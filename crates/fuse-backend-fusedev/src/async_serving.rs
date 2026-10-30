@@ -102,7 +102,13 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> AsyncFuseServing<F> {
 
         let mut set = WorkerSet::new();
         set.end_connection_on_stop(&session);
-        let exit = set.exit_flag();
+        let exit = match set.stop_signal() {
+            Ok(signal) => signal,
+            Err(e) => {
+                set.stop(&mut session, false);
+                return Err(e);
+            }
+        };
         let tracker = set.tracker();
         let (ready_tx, ready_rx) = channel::<bool>();
         for (id, file) in files.into_iter().enumerate() {
@@ -170,12 +176,9 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> AsyncFuseServing<F> {
 
 impl<F: AsyncFileSystem + Send + Sync + 'static> Drop for AsyncFuseServing<F> {
     fn drop(&mut self) {
-        // Pending reads on the workers' cloned file descriptions cannot be
-        // woken with FuseSession::wake(), which only reaches epoll-based
-        // channels: tearing the connection down, by the unmount or by
-        // stop() through fusectl, completes them with ENODEV instead, which
-        // ends poll_handler(). Requests already in flight are still served
-        // and replied before a worker exits.
+        // The stop signal wakes idle tokio workers. A pending tokio-uring
+        // read instead completes with ENODEV when unmount or fusectl ends
+        // the connection. Workers still reply to requests already in flight.
         self.workers.stop(&mut self.session, false);
     }
 }
