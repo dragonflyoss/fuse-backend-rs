@@ -85,6 +85,12 @@
   `Config::allow_idmap` is set; behind a `Vfs`, add it to
   `VfsOptions::out_opts`. `OverlayFs` isn't ready for it: it copies files
   up with the ids of the request, which are then invalid.
+- [340](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/340): Serve FreeBSD's fusefs(5) with the fusedev transport.
+  `FuseSession` mounts with nmount(2), like mount_fusefs(8), and unmounts
+  with `MNT_FORCE`, by file system id. Its channels wait in poll(2), so
+  `SyncFuseServing` runs any number of workers, and an unmount from outside
+  stops all of them. `gmake check-freebsd` also lints and tests fusedev, and
+  as root its tests mount a file system.
 
 - [344](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/344): Handle `FUSE_SYNCFS` (protocol 7.34), which virtiofs sends
   when the guest syncs the file system. Since Linux 6.18 fuseblk mounts send it
@@ -105,9 +111,7 @@
   (the negotiation clamps it to what the kernel offered), and a GitHub
   Actions job runs `gmake check-freebsd`, so `fuse-backend-core` and
   `fuse-backend-vfs` build and pass their unit tests on a real FreeBSD
-  VM. The transport and the filesystem drivers stay FreeBSD-unbuildable
-  (`nix` 0.24 does not compile there), and nothing here claims runtime
-  behavior against a FreeBSD kernel yet.
+  VM. The filesystem drivers don't build on FreeBSD.
 
 - [303](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/303): Fill in the macOS twin of the passthrough driver, turning the
   PR #182 prototype (akitaSummer's macOS port) into a working mount on top of
