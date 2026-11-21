@@ -1122,15 +1122,27 @@ pub(crate) fn mount_minor(mountinfo: &str, mountpoint: &Path) -> Option<u32> {
 /// mounted with mount(2) or fusermount before Linux 6.16. The file belongs to the user that
 /// mounted the file system.
 pub(crate) fn open_abort_file(session: &FuseSession) -> io::Result<File> {
+    open_connection_file(session, "abort", OpenOptions::new().write(true))
+}
+
+/// Open the `waiting` counter of the session's own connection.
+#[cfg(all(test, feature = "uring", feature = "async-io"))]
+pub(crate) fn open_waiting_file(session: &FuseSession) -> io::Result<File> {
+    open_connection_file(session, "waiting", OpenOptions::new().read(true))
+}
+
+fn open_connection_file(
+    session: &FuseSession,
+    name: &str,
+    options: &OpenOptions,
+) -> io::Result<File> {
     let (Some(connection), Some(file)) = (session.connection, &session.file) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "the session doesn't know its connection",
         ));
     };
-    let abort = OpenOptions::new()
-        .write(true)
-        .open(format!("/sys/fs/fuse/connections/{connection}/abort"))?;
+    let control = options.open(format!("/sys/fs/fuse/connections/{connection}/{name}"))?;
     // A torn down connection reports POLLERR, and a failed poll can't tell.
     let mut fds = [PollFd::new(file.as_fd(), PollFlags::empty())];
     if poll(&mut fds, PollTimeout::from(0u16)) != Ok(0) {
@@ -1139,7 +1151,7 @@ pub(crate) fn open_abort_file(session: &FuseSession) -> io::Result<File> {
             "the connection has ended",
         ));
     }
-    Ok(abort)
+    Ok(control)
 }
 
 /// The fusectl name of the connection of the fuse fd `file`, from its fdinfo on Linux 6.16 and
