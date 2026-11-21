@@ -259,6 +259,27 @@ impl PseudoFs {
         inodes.get(&ino).map(|o| o.parent)
     }
 
+    /// Look up a mountpoint's synthetic parent, unless an ancestor covers its path.
+    pub(super) fn lookup_visible_parent(
+        &self,
+        ino: u64,
+        is_mountpoint: impl Fn(u64) -> bool,
+    ) -> Result<Entry> {
+        let inodes = self.inodes.load();
+        let stale = || Error::from_raw_os_error(libc::ESTALE);
+        let parent = inodes.get(&ino).ok_or_else(stale)?.parent;
+        let mut ancestor = parent;
+        loop {
+            if is_mountpoint(ancestor) {
+                return Err(stale());
+            }
+            if ancestor == ROOT_ID {
+                return Ok(self.get_entry(parent));
+            }
+            ancestor = inodes.get(&ancestor).ok_or_else(stale)?.parent;
+        }
+    }
+
     #[allow(dead_code)]
     pub fn evict_inode(&self, ino: u64) {
         let _guard = self.lock.lock();
