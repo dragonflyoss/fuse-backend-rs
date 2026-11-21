@@ -2295,7 +2295,9 @@ mod tests {
 
         let server = Server::new(DirFs::default());
         let (version, _) = server.init_state();
-        server.restore_init(version, FsOptions::SETXATTR_EXT);
+        server
+            .restore_init(version, FsOptions::SETXATTR_EXT)
+            .unwrap();
         let setxattr_in = SetxattrIn {
             size: XATTR_VALUE.len() as u32,
             flags: 0,
