@@ -1,11 +1,29 @@
 name: Rust
 
 on:
+  # Runner budget (2026-11-25): pushes used to trigger the full 5-arch
+  # matrix on every branch, and the e2e suites in xfstests.yml used to
+  # run on every push and pull request too. Together that was ~10
+  # concurrent jobs per push, which saturated the shared org runner
+  # pool and got Actions disabled repo-wide. Pushes and pull requests
+  # now run only the always-on checks: the amd64 CI job below, MSRV,
+  # Macos-CI and deny. The other arch rows (the CI-heavy job) run on
+  # the nightly schedule and on demand through the arch input.
   push:
-    branches: '*'
+    branches: [ master ]
   pull_request:
     branches: [ master ]
+  schedule:
+    # Full 5-arch matrix nightly at an off-peak hour (02:30 UTC);
+    # schedule events run the default branch's copy of this workflow.
+    - cron: '30 2 * * *'
   workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Architecture to check (all = whole matrix)'
+        type: choice
+        options: [all, amd64, arm64, ppc64le, riscv64, s390x]
+        default: all
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +32,16 @@ env:
 jobs:
   CI:
     runs-on: ubuntu-latest
+    # The always-on amd64 row: runs on push to master and on pull
+    # requests (see the runner budget note at the top of this file),
+    # and also on the nightly schedule and on manual dispatch.
+    if: >-
+      github.event_name == 'schedule'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'amd64'))
+      || github.event_name == 'push'
+      || github.event_name == 'pull_request'
     # The smoke step mounts real FUSE filesystems; a hung request through
     # them never returns, and cargo's "over 60 seconds" notice does not abort
     # the test. Bound the job so a hang fails loudly instead of sitting for
@@ -21,7 +49,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        arch: [amd64, arm64, ppc64le, riscv64, s390x]
+        arch: [amd64]
     steps:
     - uses: actions/checkout@v3
     - name: Cache cargo
@@ -76,6 +104,49 @@ jobs:
         run_privileged make test
         run_privileged make smoke-all
         sudo chown -R $(id -u):$(id -g) "${HOME}/.cargo"
+
+  CI-heavy:
+    runs-on: ubuntu-latest
+    # The other arch rows live in their own job because the matrix
+    # context is not available in a job-level if (actions/runner#1985):
+    # referencing matrix.arch there fails the whole workflow at parse
+    # time. This job runs on the nightly schedule and on manual
+    # dispatch; on push and pull-request events the whole job is
+    # skipped and each row reports a skipped check.
+    if: >-
+      github.event_name == 'schedule'
+      || (github.event_name == 'workflow_dispatch'
+      && github.event.inputs.arch != 'amd64')
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        arch: [arm64, ppc64le, riscv64, s390x]
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-${{ matrix.arch }}
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      # The matrix context is available at step level, so a manual
+      # dispatch can still be narrowed to a single architecture here.
+      if: >-
+        github.event_name != 'workflow_dispatch'
+        || github.event.inputs.arch == 'all'
+        || github.event.inputs.arch == matrix.arch
+      run: |
+        declare -A rust_target_map=( ["amd64"]="x86_64-unknown-linux-musl" ["arm64"]="aarch64-unknown-linux-musl" ["ppc64le"]="powerpc64le-unknown-linux-gnu" ["riscv64"]="riscv64gc-unknown-linux-gnu" ["s390x"]="s390x-unknown-linux-gnu")
+        RUST_TARGET=${rust_target_map[${{ matrix.arch }}]}
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=$RUST_TARGET -e CARGO=cross check
 
   MSRV:
     # `CI` builds on `stable` only, so nothing notices when a change quietly
