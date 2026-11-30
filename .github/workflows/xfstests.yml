@@ -5,7 +5,15 @@ on:
   # to every branch and on every pull request, which together with the
   # arch matrix in rust.yml saturated the shared org runner pool (see
   # the note there) and got Actions disabled repo-wide. They now run
-  # nightly and on demand through the suite input.
+  # nightly, on demand through the suite input, and when a maintainer
+  # adds the `run-heavy-ci` label: once the always-on checks pass, that
+  # label runs the suites as PR checks for an early preview. The label
+  # gates the add event only — a later push re-skips the jobs until the
+  # label is removed and re-added, and removing the label clears a
+  # failed preview without a new push.
+  pull_request:
+    branches: [ master ]
+    types: [ labeled, unlabeled ]
   workflow_dispatch:
     inputs:
       suite:
@@ -29,6 +37,9 @@ jobs:
       github.event_name == 'schedule'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'xfstests-passthrough'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -53,6 +64,9 @@ jobs:
       github.event_name == 'schedule'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'xfstests-overlay'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -77,6 +91,9 @@ jobs:
       github.event_name == 'schedule'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'unionmount'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -101,6 +118,9 @@ jobs:
       github.event_name == 'schedule'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'hardlink'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4

@@ -8,11 +8,21 @@ on:
   # pool and got Actions disabled repo-wide. Pushes and pull requests
   # now run only the always-on checks: the amd64 CI job below, MSRV,
   # Macos-CI and deny. The other arch rows (the CI-heavy job) run on
-  # the nightly schedule and on demand through the arch input.
+  # the nightly schedule, on demand through the arch input, and when a
+  # maintainer adds the `run-heavy-ci` label: once the always-on checks
+  # pass, that label runs the full matrix (and, in xfstests.yml, the e2e
+  # suites) as PR checks for an early preview. The label gates the add
+  # event only — a later push re-skips the heavy rows until the label is
+  # removed and re-added, and removing the label clears a failed
+  # preview without a new push. The always-on jobs skip label
+  # add/remove events so a label never re-runs them; note that this
+  # re-reports them as skipped, which counts as passed and can mask a
+  # failed always-on check on the PR page.
   push:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
   schedule:
     # Full 5-arch matrix nightly at an off-peak hour (02:30 UTC);
     # schedule events run the default branch's copy of this workflow.
@@ -32,16 +42,22 @@ env:
 jobs:
   CI:
     runs-on: ubuntu-latest
-    # The always-on amd64 row: runs on push to master and on pull
-    # requests (see the runner budget note at the top of this file),
-    # and also on the nightly schedule and on manual dispatch.
+    # The always-on amd64 row: runs on push to master and on ordinary
+    # pull-request events (see the runner budget note at the top of
+    # this file), and also on the nightly schedule, on manual dispatch,
+    # and on pull requests labeled `run-heavy-ci`. Label add/remove
+    # events with any other label run nothing here, so adding e.g.
+    # `run-benchmark` does not re-run the always-on checks.
     if: >-
       github.event_name == 'schedule'
       || (github.event_name == 'workflow_dispatch'
       && (github.event.inputs.arch == 'all'
       || github.event.inputs.arch == 'amd64'))
       || github.event_name == 'push'
-      || github.event_name == 'pull_request'
+      || (github.event_name == 'pull_request'
+      && ((github.event.action != 'labeled' && github.event.action != 'unlabeled')
+      || (github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')))
     # The smoke step mounts real FUSE filesystems; a hung request through
     # them never returns, and cargo's "over 60 seconds" notice does not abort
     # the test. Bound the job so a hang fails loudly instead of sitting for
@@ -110,13 +126,18 @@ jobs:
     # The other arch rows live in their own job because the matrix
     # context is not available in a job-level if (actions/runner#1985):
     # referencing matrix.arch there fails the whole workflow at parse
-    # time. This job runs on the nightly schedule and on manual
-    # dispatch; on push and pull-request events the whole job is
-    # skipped and each row reports a skipped check.
+    # time. This job runs on the nightly schedule, on manual dispatch,
+    # and on pull requests labeled `run-heavy-ci` (early preview). On
+    # ordinary PR events and on other label add/remove events the whole
+    # job is skipped and each row reports a skipped check; removing
+    # `run-heavy-ci` re-skips the rows, clearing a failed preview.
     if: >-
       github.event_name == 'schedule'
       || (github.event_name == 'workflow_dispatch'
       && github.event.inputs.arch != 'amd64')
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     timeout-minutes: 30
     strategy:
       matrix:
@@ -160,6 +181,11 @@ jobs:
     # `simple_logger` 5.2 floors `time` at a release needing rustc 1.88), so
     # they are excluded; the stable-toolchain jobs still build them (`CI`
     # runs the benchmark smoke, `xfstests` and `benchmark` build the daemons).
+    # Skip label add/remove events: the always-on checks already ran on
+    # the PR's opened/synchronize event, and a label must not re-run them.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -196,6 +222,10 @@ jobs:
       run: cargo check --workspace --all-features --all-targets --exclude passthrough --exclude overlay --exclude fuse-backend-rs-benchmark
 
   Macos-CI:
+    # Skip label add/remove events, like the MSRV job above.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
     runs-on: macos-latest
     # The e2e mounts a fuse-t filesystem; a hung request through a hard NFS
     # mount never returns, and without a timeout the job sits for GitHub's
@@ -227,6 +257,10 @@ jobs:
 
   deny:
     name: Cargo Deny
+    # Skip label add/remove events, like the MSRV job above.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
