@@ -7,18 +7,18 @@ on:
   # concurrent jobs per push, which saturated the shared org runner
   # pool and got Actions disabled repo-wide. Pushes and pull requests
   # now run only the always-on checks: the amd64 CI job below, MSRV,
-  # Macos-CI and deny. The other arch rows (the CI-heavy job) run on the
+  # Macos-CI and deny. The other arch rows (the four CI-heavy jobs) run on the
   # nightly schedule, on demand through the arch input, and when a
   # maintainer adds the `run-heavy-ci` label: once the always-on checks
-  # pass, that label runs the full matrix (and, in xfstests.yml, the e2e
+  # pass, that label runs the full 5-arch set (and, in xfstests.yml, the e2e
   # suites) as PR checks for an early preview. The label gates the add
   # event only — a later push re-skips the heavy rows until the label is
   # removed and re-added. The enforced gate is the merge queue: the
   # heavy rows are required checks, but on ordinary PR events their jobs
   # are skipped, and GitHub counts a skipped check as passed, so the PR
-  # can enter the queue. On merge_group events the full matrix runs for
-  # real on the merge candidate, and the PR merges only when every row
-  # is green. Removing the label re-skips the heavy rows, clearing a
+  # can enter the queue. On merge_group events all five arch jobs run
+  # for real on the merge candidate, and the PR merges only when every
+  # row is green. Removing the label re-skips the heavy rows, clearing a
   # failed preview without a new push. (Label events also re-report the
   # always-on checks as skipped, which can mask a failed always-on check
   # on the PR page; the queue re-runs them, so the gate still holds.)
@@ -29,13 +29,13 @@ on:
     types: [ opened, synchronize, reopened, labeled, unlabeled ]
   merge_group:
   schedule:
-    # Full 5-arch matrix nightly at an off-peak hour (02:30 UTC);
+    # All five arch jobs nightly at an off-peak hour (02:30 UTC);
     # schedule events run the default branch's copy of this workflow.
     - cron: '30 2 * * *'
   workflow_dispatch:
     inputs:
       arch:
-        description: 'Architecture to check (all = whole matrix)'
+        description: 'Architecture to check (all = every arch)'
         type: choice
         options: [all, amd64, arm64, ppc64le, riscv64, s390x]
         default: all
@@ -127,38 +127,41 @@ jobs:
         run_privileged make smoke-all
         sudo chown -R $(id -u):$(id -g) "${HOME}/.cargo"
 
-  CI-heavy:
+  CI-arm64:
+    name: CI-heavy (arm64)
     runs-on: ubuntu-latest
-    # The other arch rows live in their own job because the matrix
-    # context is not available in a job-level if (actions/runner#1985):
-    # referencing matrix.arch there fails the whole workflow at parse
-    # time. This job runs on the nightly schedule, on manual dispatch,
-    # on pull requests labeled `run-heavy-ci` (early preview), and on
-    # every merge-queue candidate (the enforced pre-merge gate). On
-    # ordinary PR events and on other label add/remove events the whole
-    # job is skipped and each row reports a skipped check, which GitHub
-    # counts as passed — that is what lets these rows be required
-    # checks without running on every PR. Removing `run-heavy-ci`
-    # re-skips them, so a failed preview stops blocking the queue.
+    # One static job per arch instead of a matrix: a matrix job whose
+    # job-level if is false reports a single aggregate check ("CI-heavy"),
+    # while a running matrix reports per-leg names ("CI-heavy (arm64)") —
+    # the asymmetry makes either name unusable as a required check, since
+    # the PR side and the merge-queue side would never agree. A static
+    # job reports the same name whether skipped or run. (The matrix
+    # context is also unavailable in job-level ifs, actions/runner#1985.)
+    # These rows run on the nightly schedule, on manual dispatch, on pull
+    # requests labeled `run-heavy-ci` (early preview), and on every
+    # merge-queue candidate (the enforced pre-merge gate). On ordinary PR
+    # events and on other label add/remove events the job is skipped and
+    # its check counts as passed — that is what lets these rows be
+    # required checks without running on every PR. Removing
+    # `run-heavy-ci` re-skips them, so a failed preview stops blocking
+    # the queue.
     if: >-
       github.event_name == 'schedule'
       || github.event_name == 'merge_group'
       || (github.event_name == 'workflow_dispatch'
-      && github.event.inputs.arch != 'amd64')
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'arm64'))
       || (github.event_name == 'pull_request'
       && github.event.action == 'labeled'
       && github.event.label.name == 'run-heavy-ci')
     timeout-minutes: 30
-    strategy:
-      matrix:
-        arch: [arm64, ppc64le, riscv64, s390x]
     steps:
     - uses: actions/checkout@v3
     - name: Cache cargo
       uses: Swatinem/rust-cache@v2.2.0
       with:
         cache-on-failure: true
-        key: ${{ runner.os }}-cargo-${{ matrix.arch }}
+        key: ${{ runner.os }}-cargo-arm64
     - name: Install Rust
       uses: actions-rs/toolchain@v1
       with:
@@ -166,18 +169,109 @@ jobs:
         toolchain: stable
         override: true
     - name: build and check
-      # The matrix context is available at step level, so a manual
-      # dispatch can still be narrowed to a single architecture here.
-      if: >-
-        github.event_name != 'workflow_dispatch'
-        || github.event.inputs.arch == 'all'
-        || github.event.inputs.arch == matrix.arch
       run: |
-        declare -A rust_target_map=( ["amd64"]="x86_64-unknown-linux-musl" ["arm64"]="aarch64-unknown-linux-musl" ["ppc64le"]="powerpc64le-unknown-linux-gnu" ["riscv64"]="riscv64gc-unknown-linux-gnu" ["s390x"]="s390x-unknown-linux-gnu")
-        RUST_TARGET=${rust_target_map[${{ matrix.arch }}]}
         cargo install --version 0.2.5 cross
         rustup component add rustfmt clippy
-        make -e RUST_TARGET=$RUST_TARGET -e CARGO=cross check
+        make -e RUST_TARGET=aarch64-unknown-linux-musl -e CARGO=cross check
+
+  CI-ppc64le:
+    name: CI-heavy (ppc64le)
+    runs-on: ubuntu-latest
+    # Same gating as CI-arm64 above; see the comment there.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'ppc64le'))
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-ppc64le
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      run: |
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=powerpc64le-unknown-linux-gnu -e CARGO=cross check
+
+  CI-riscv64:
+    name: CI-heavy (riscv64)
+    runs-on: ubuntu-latest
+    # Same gating as CI-arm64 above; see the comment there.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'riscv64'))
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-riscv64
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      run: |
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=riscv64gc-unknown-linux-gnu -e CARGO=cross check
+
+  CI-s390x:
+    name: CI-heavy (s390x)
+    runs-on: ubuntu-latest
+    # Same gating as CI-arm64 above; see the comment there.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 's390x'))
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-s390x
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      run: |
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=s390x-unknown-linux-gnu -e CARGO=cross check
 
   MSRV:
     # `CI` builds on `stable` only, so nothing notices when a change quietly
