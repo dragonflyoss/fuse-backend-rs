@@ -9,11 +9,20 @@ on:
   # adds the `run-heavy-ci` label: once the always-on checks pass, that
   # label runs the suites as PR checks for an early preview. The label
   # gates the add event only — a later push re-skips the jobs until the
-  # label is removed and re-added, and removing the label clears a
-  # failed preview without a new push.
+  # label is removed and re-added. The enforced gate is the merge queue:
+  # the suites are required checks, so the workflow also triggers on
+  # ordinary PR events, where every job is skipped — GitHub counts a
+  # skipped check as passed, which lets the PR enter the queue. On
+  # merge_group events every suite runs for real on the merge candidate,
+  # and the PR merges only when they are all green. Removing the label
+  # re-skips the jobs, clearing a failed preview without a new push.
+  # Each job is bounded by timeout-minutes: a hung FUSE request never
+  # returns, and these jobs gate the merge queue, so a hang must fail
+  # loudly instead of holding a runner for GitHub's 360-minute default.
   pull_request:
     branches: [ master ]
-    types: [ labeled, unlabeled ]
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
+  merge_group:
   workflow_dispatch:
     inputs:
       suite:
@@ -33,8 +42,10 @@ env:
 jobs:
   xfstests_on_passthrough:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: >-
       github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'xfstests-passthrough'
       || (github.event_name == 'pull_request'
@@ -60,8 +71,10 @@ jobs:
 
   xfstests_on_overlayfs:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: >-
       github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'xfstests-overlay'
       || (github.event_name == 'pull_request'
@@ -87,8 +100,10 @@ jobs:
 
   unionmount_testsuite_on_overlayfs:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: >-
       github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'unionmount'
       || (github.event_name == 'pull_request'
@@ -114,8 +129,10 @@ jobs:
 
   hardlink_e2e_on_overlayfs:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: >-
       github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
       || github.event.inputs.suite == 'all'
       || github.event.inputs.suite == 'hardlink'
       || (github.event_name == 'pull_request'
