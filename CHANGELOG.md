@@ -44,6 +44,13 @@
   permission bits, owner and group of the directories `Vfs` serves itself: its root while no file
   system is mounted at `/`, and the directories on the path to each mount point. The defaults
   keep today's root-owned `0777` ([#148](https://github.com/cloud-hypervisor/fuse-backend-rs/issues/148)).
+- [332](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/332): Fuzz the request server. The `server` and `async_server` targets under `fuzz/`
+  feed arbitrary requests to `handle_message()` and `async_handle_message()`. They check that
+  the server doesn't panic, that a request taking no reply gets none, and that every other
+  request gets exactly one well formed reply. The harness lives in the `fuzz/common` crate,
+  whose tests check the seeds, replay the inputs in `fuzz/regressions` and run a short mutation
+  loop on stable. A new `Fuzz` CI job runs those tests, and on pull requests also runs each
+  target for five minutes on nightly.
 - [330](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/330): `Server` sends the other FUSE notifications: `notify_delete()`,
   `notify_store()`, `notify_retrieve()`, `notify_expire_entry()` (Linux 6.2, needs
   `FsOptions::HAS_EXPIRE_ONLY`, which `Vfs` now negotiates), `notify_increment_epoch()` (Linux
