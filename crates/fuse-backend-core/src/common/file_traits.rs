@@ -527,6 +527,44 @@ mod async_io {
             bufs: Vec<FileVolatileBuf>,
             offset: u64,
         ) -> (Result<usize>, Vec<FileVolatileBuf>);
+
+        /// Read bytes from this file at `offset` into `buf`, which the IO owns until it completes.
+        ///
+        /// The data goes to the start of `buf`, up to its capacity, and the length of `buf` grows
+        /// to cover it. Unlike [`async_read_at_volatile`](Self::async_read_at_volatile), this IO may
+        /// be dropped in flight: an io_uring-backed implementation moves `buf` into the operation,
+        /// so the runtime keeps it alive until the kernel is done with it.
+        ///
+        /// The default implementation borrows from `buf` and leaks it if the future is dropped in
+        /// flight, so the kernel never writes into freed memory. Implementations with an
+        /// owned-buffer IO path (such as [`File`]) override this to avoid the leak.
+        async fn async_read_at_owned(&self, buf: Vec<u8>, offset: u64) -> (Result<usize>, Vec<u8>) {
+            struct LeakOnDrop {
+                buf: Vec<u8>,
+                done: bool,
+            }
+            impl Drop for LeakOnDrop {
+                fn drop(&mut self) {
+                    if !self.done {
+                        std::mem::forget(std::mem::take(&mut self.buf));
+                    }
+                }
+            }
+            let mut guard = LeakOnDrop { buf, done: false };
+            // Safe because the buffer covers the capacity of `guard.buf`, which outlives the read
+            // (or is leaked if the future is dropped first).
+            let vbuf = unsafe {
+                FileVolatileBuf::from_raw_ptr(guard.buf.as_mut_ptr(), 0, guard.buf.capacity())
+            };
+            let (res, _) = self.async_read_at_volatile(vbuf, offset).await;
+            guard.done = true;
+            let mut buf = std::mem::take(&mut guard.buf);
+            if let Ok(n) = res {
+                // Safe because the read initialized the first `n` bytes.
+                unsafe { buf.set_len(buf.len().max(n)) };
+            }
+            (res, buf)
+        }
     }
 
     #[async_trait::async_trait(?Send)]
@@ -537,6 +575,14 @@ mod async_io {
             offset: u64,
         ) -> (Result<usize>, FileVolatileBuf) {
             self.async_read_at(buf, offset).await
+        }
+
+        async fn async_read_at_owned(&self, buf: Vec<u8>, offset: u64) -> (Result<usize>, Vec<u8>) {
+            // Dispatch explicitly to the inherent method, which moves `buf` into the io_uring
+            // operation so a dropped read never leaks. The explicit `File::` prefix keeps this
+            // unambiguous and makes removing the inherent method a compile error instead of
+            // silent infinite recursion back into this trait default.
+            File::async_read_at_owned(self, buf, offset).await
         }
 
         async fn async_read_vectored_at_volatile(
@@ -870,6 +916,10 @@ mod async_io {
             offset: u64,
         ) -> (Result<usize>, FileVolatileBuf) {
             <T as AsyncFileReadWriteVolatile>::async_read_at_volatile(&**self, buf, offset).await
+        }
+
+        async fn async_read_at_owned(&self, buf: Vec<u8>, offset: u64) -> (Result<usize>, Vec<u8>) {
+            <T as AsyncFileReadWriteVolatile>::async_read_at_owned(&**self, buf, offset).await
         }
 
         async fn async_read_vectored_at_volatile(

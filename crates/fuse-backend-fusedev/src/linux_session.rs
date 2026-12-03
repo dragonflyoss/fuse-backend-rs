@@ -1837,7 +1837,7 @@ mod asyncio {
                 },
                 None => None,
             };
-            let (result, read_buf) = file.async_read_owned_at(std::mem::take(buf), 0).await;
+            let (result, read_buf) = file.async_read_at_owned(std::mem::take(buf), 0).await;
             *buf = read_buf;
             match (result, guard) {
                 (Err(e), Some(mut guard)) if e.raw_os_error() == Some(libc::EAGAIN) => {

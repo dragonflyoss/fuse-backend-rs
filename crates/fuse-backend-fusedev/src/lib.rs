@@ -596,7 +596,6 @@ pub trait FuseChannelExt {
 #[cfg(feature = "async-io")]
 mod async_io {
     use super::*;
-    use fuse_backend_core::file_buf::FileVolatileBuf;
     use fuse_backend_core::file_traits::AsyncFileReadWriteVolatile;
 
     impl<'a, S: BitmapSlice> FuseDevWriter<'a, S> {
@@ -708,15 +707,20 @@ mod async_io {
         ) -> io::Result<usize> {
             self.check_available_space(count)?;
 
-            // Continue at the writer's current position, like the synchronous
-            // write_from_at() does, so a partially written buffer can be
-            // completed asynchronously.
-            let buf = unsafe {
-                FileVolatileBuf::new_with_data(&mut self.buf.available_slice()[..count], 0)
-            };
-            let (res, _) = src.async_read_at_volatile(buf, off).await;
+            // Read into a buffer the IO owns, then copy the completed payload into
+            // the reply buffer at the current position. Reading into owned memory
+            // means a dropped read can't leave the kernel writing into the borrowed
+            // request buffer (which may be freed or reused); the copy runs only after
+            // the read completes, while this writer still borrows the reply buffer.
+            // The inline RWF_NOWAIT fast path already served the cache-resident prefix
+            // zero-copy, so only this cache-miss remainder pays the copy, where IO
+            // latency dwarfs it.
+            let (res, owned) = src
+                .async_read_at_owned(Vec::with_capacity(count), off)
+                .await;
             match res {
                 Ok(cnt) => {
+                    self.buf.available_slice()[..cnt].copy_from_slice(&owned[..cnt]);
                     self.buf.account_written(cnt);
                     if self.buffered {
                         Ok(cnt)

@@ -403,7 +403,7 @@
   now builds the host open flags with the same helper as `open_inode()`.
 - [385](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/385): tokio-uring doesn't cancel an IO whose future is dropped, so the kernel went on
   reading or writing buffers that their owner had freed or reused. `FuseDevTask` now reads
-  requests into buffers that the read owns, with the new `async_file::File::async_read_owned_at()`,
+  requests into buffers that the read owns, with the new `async_file::File::async_read_at_owned()`,
   and runs each request in the new `async_file::TrackedRequest`. When `poll_handler()` is
   dropped, for example in a `select!` on shutdown, it leaks the requests with IO into their
   buffers in flight, and it also leaks a request that completes with such IO in flight.
