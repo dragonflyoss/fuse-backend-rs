@@ -33,7 +33,10 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+#[cfg(feature = "async-io")]
+use std::task::Poll;
+use std::task::Waker;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,6 +63,7 @@ use fuse_backend_core::{
 };
 #[cfg(feature = "async-io")]
 use futures_util::{
+    future::BoxFuture,
     stream::{FuturesUnordered, StreamExt},
     FutureExt,
 };
@@ -72,7 +76,7 @@ use crate::linux_session::mount_minor_at;
 use crate::serving::{FuseServing, WorkerSet};
 #[cfg(feature = "async-io")]
 use crate::FuseDevTask;
-use crate::{FuseChannel, FuseDevReaderExt, FuseSession, FUSE_HEADER_SIZE};
+use crate::{FuseChannel, FuseDevReaderExt, FuseSession, StopSignal, FUSE_HEADER_SIZE};
 
 /// Size of `fuse_in_header`/`fuse_out_header` on the wire.
 const IN_HEADER_SIZE: usize = 40;
@@ -109,8 +113,10 @@ pub struct UringConfig {
     /// needs buffer pools and CAP_SYS_ADMIN, and the transport serves
     /// without it otherwise. File systems must pass reads and writes of
     /// such opens to `ZeroCopyWriter::write_from()` and
-    /// `ZeroCopyReader::read_to()` with a file that has a descriptor.
-    /// `UringFuseServing::new_async()` ignores it.
+    /// `ZeroCopyReader::read_to()`, or their async versions, with a file
+    /// that has a descriptor (`raw_fd()` of `FileReadWriteVolatile` or
+    /// `AsyncFileReadWriteVolatile`). Other files take a slower copy through
+    /// memory.
     pub zero_copy: bool,
 }
 
@@ -349,6 +355,7 @@ pub struct UringWriter<'a, S: BitmapSlice = ()> {
 }
 
 /// Reads a file into the client pages of a zero-copy READ.
+#[cfg_attr(feature = "async-io", async_trait::async_trait)]
 trait ZeroCopySink: Sync {
     /// Read `count` bytes from the file `fd` at offset `off` into the client
     /// pages, starting `pos` bytes into them. Returns how many it read.
@@ -368,6 +375,19 @@ trait ZeroCopySink: Sync {
         count: usize,
         fill: &mut dyn FnMut(&mut [u8]) -> io::Result<usize>,
     ) -> io::Result<usize>;
+
+    /// Like `read_from_file()`, for asynchronous handlers. The default
+    /// calls `read_from_file()`, which blocks the thread.
+    #[cfg(feature = "async-io")]
+    async fn async_read_from_file(
+        &self,
+        pos: usize,
+        fd: RawFd,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        self.read_from_file(pos, fd, count, off)
+    }
 }
 
 /// The reply data of a zero-copy READ: up to `cap` bytes that `sink` reads
@@ -380,6 +400,34 @@ struct ZeroCopyBody<'a> {
 }
 
 impl ZeroCopyBody<'_> {
+    /// Read up to `count` bytes of `fd` at `off` into the client pages,
+    /// after what is there.
+    fn read_from_file(&mut self, fd: RawFd, count: usize, off: u64) -> io::Result<usize> {
+        let cnt = self
+            .sink
+            .read_from_file(self.len, fd, count, off)?
+            .min(count);
+        self.len += cnt;
+        Ok(cnt)
+    }
+
+    /// Like `read_from_file()`, without blocking the worker.
+    #[cfg(feature = "async-io")]
+    async fn async_read_from_file(
+        &mut self,
+        fd: RawFd,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        let cnt = self
+            .sink
+            .async_read_from_file(self.len, fd, count, off)
+            .await?
+            .min(count);
+        self.len += cnt;
+        Ok(cnt)
+    }
+
     /// Copy `data` from memory into the client pages, after what is there.
     fn push_memory(&mut self, data: &[u8]) -> io::Result<()> {
         check_space(self.cap - self.len, data.len())?;
@@ -439,8 +487,8 @@ impl<'a, S: BitmapSlice> UringWriter<'a, S> {
     }
 
     /// Let `sink` produce up to `cap` bytes of reply data, for a zero-copy
-    /// READ. `write_from_at()` then reads the file into the client pages
-    /// instead of the body.
+    /// READ. `write_from_at()` and `async_write_from_at()` then read the file
+    /// into the client pages instead of the body.
     fn with_zero_copy(mut self, sink: &'a dyn ZeroCopySink, cap: usize) -> Self {
         self.zero_copy = Some(ZeroCopyBody { sink, cap, len: 0 });
         self
@@ -611,9 +659,7 @@ impl<'a, S: BitmapSlice> UringWriter<'a, S> {
                 zc.len += cnt;
                 return Ok(cnt);
             };
-            let cnt = zc.sink.read_from_file(zc.len, fd, count, off)?.min(count);
-            zc.len += cnt;
-            return Ok(cnt);
+            return zc.read_from_file(fd, count, off);
         }
         let tail = self.body_tail(count)?;
         // Safe because body_tail() checked that count bytes fit.
@@ -640,13 +686,21 @@ impl<'a, S: BitmapSlice> UringWriter<'a, S> {
         count: usize,
         off: u64,
     ) -> io::Result<usize> {
-        if self.zero_copy.is_some() {
-            // Moving zero-copy data waits on the worker's ring, which only
-            // the synchronous handlers may do.
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "zero-copy data can't be written asynchronously",
-            ));
+        if let Some(zc) = self.zero_copy.as_mut() {
+            check_space(zc.cap - zc.len, count)?;
+            let Some(fd) = src.raw_fd() else {
+                // Read the file into memory, and copy that into the client
+                // pages.
+                let mut data = Vec::with_capacity(count);
+                // Safe because `data` outlives the read.
+                let buf = unsafe { FileVolatileBuf::from_raw_ptr(data.as_mut_ptr(), 0, count) };
+                let cnt = src.async_read_at_volatile(buf, off).await.0?.min(count);
+                // Safe because the read placed `cnt` bytes into `data`.
+                unsafe { data.set_len(cnt) };
+                zc.push_memory(&data)?;
+                return Ok(cnt);
+            };
+            return zc.async_read_from_file(fd, count, off).await;
         }
         let tail = self.body_tail(count)?;
         // Safe because body_tail() checked that count bytes fit, and the
@@ -708,6 +762,10 @@ impl<'a, S: BitmapSlice> Writer for UringWriter<'a, S> {
         UringWriter::write_from_at(self, src, count, off)
     }
 
+    fn prefers_fd(&self) -> bool {
+        self.zero_copy.is_some()
+    }
+
     fn split_at(&mut self, offset: usize) -> Result<Self> {
         UringWriter::split_at(self, offset)
     }
@@ -752,6 +810,24 @@ impl<'a, S: BitmapSlice> Writer for UringWriter<'a, S> {
         off: u64,
     ) -> io::Result<usize> {
         UringWriter::async_write_from_at(self, src, count, off).await
+    }
+
+    /// The reply of a zero-copy READ reads the file into the client pages on
+    /// the worker's ring, see `ZeroCopyIo::run_async()`.
+    #[cfg(feature = "async-io")]
+    fn async_write_from_fd(
+        &mut self,
+        fd: RawFd,
+        count: usize,
+        off: u64,
+    ) -> std::result::Result<BoxFuture<'_, io::Result<usize>>, &mut Self> {
+        match self.zero_copy {
+            Some(ref mut zc) => Ok(Box::pin(async move {
+                check_space(zc.cap - zc.len, count)?;
+                zc.async_read_from_file(fd, count, off).await
+            })),
+            None => Err(self),
+        }
     }
 
     #[cfg(feature = "async-io")]
@@ -961,53 +1037,229 @@ fn cmd_sqe(
 /// 128-byte SQEs.
 type FuseRing = IoUring<squeue::Entry128, cqueue::Entry>;
 
-/// The number of zero-copy requests served, for the tests.
+/// Counts of a serving layer's zero-copy requests and of its copies through
+/// memory, for the tests.
 #[cfg(test)]
-static ZERO_COPY_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[derive(Default)]
+struct ZeroCopyCounts {
+    requests: std::sync::atomic::AtomicUsize,
+    bounces: std::sync::atomic::AtomicUsize,
+}
 
-/// The number of copies of zero-copy data through memory, for the tests.
-#[cfg(test)]
-static ZERO_COPY_BOUNCES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Set in the `user_data` of a zero-copy fixed-buffer operation. Its low 32
+/// bits are the index of the entry whose request runs it, and bits 32 to 62
+/// count the operations of that entry. Entry indexes never reach it.
+const ZERO_COPY_FLAG: u64 = 1 << 63;
 
-/// `user_data` of a zero-copy fixed-buffer operation. Entry indexes never
-/// reach it.
-const ZERO_COPY_USER_DATA: u64 = u64::MAX;
+/// The `user_data` of the poll on the stop signal, which completes once the
+/// signal stops. Entry indexes never reach it.
+const STOP_USER_DATA: u64 = ZERO_COPY_FLAG - 1;
+
+/// The id of the current thread, cached, because `thread::current()` clones
+/// an `Arc`.
+fn current_thread() -> thread::ThreadId {
+    thread_local! {
+        static ID: thread::ThreadId = thread::current().id();
+    }
+    ID.with(|id| *id)
+}
+
+/// Lock `mutex`, also if a thread panicked while it held the lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A worker's ring and what it took off the ring. The worker loop shares
+/// it with the requests that run zero-copy operations on the ring.
+struct RingState {
+    ring: FuseRing,
+    completions: Completions,
+    /// The commits that the worker queued. They stay out of the submission
+    /// queue until the worker submits, or a zero-copy request that submits
+    /// from another thread would send them too. The kernel runs a command's
+    /// task work on the thread that submitted it. Once that thread has
+    /// exited, the request that arrives for the entry fails with ECANCELED,
+    /// and the kernel frees the entry.
+    commits: Vec<squeue::Entry128>,
+}
+
+impl RingState {
+    /// The state of `ring`, while the kernel holds all `nr_entries`
+    /// entries, behind the lock its users share.
+    fn new(ring: FuseRing, nr_entries: usize) -> Mutex<RingState> {
+        Mutex::new(RingState {
+            ring,
+            completions: Completions::new(nr_entries),
+            commits: Vec::with_capacity(nr_entries),
+        })
+    }
+
+    /// Take all completions off the ring, see `Completions::receive()`.
+    fn receive(&mut self) {
+        self.completions.receive(&mut self.ring);
+    }
+
+    /// Queue the `COMMIT_AND_FETCH` of `entry`, at index `idx`, which hands
+    /// its staged reply to the kernel and registers it for the next
+    /// request.
+    fn commit(&mut self, fd: RawFd, entry: &UringEntry, idx: usize) {
+        let commit_id = entry.header().ring_ent_in_out.commit_id;
+        self.commits.push(entry.cmd_sqe(
+            fd,
+            FUSE_IO_URING_CMD_COMMIT_AND_FETCH,
+            commit_id,
+            idx as u64,
+        ));
+    }
+
+    /// Move the queued commits to the submission queue, submitting when it
+    /// is full. It never holds more commits than completed entries, so
+    /// submitting must eventually make room.
+    fn queue_commits(&mut self) -> io::Result<()> {
+        while !self.commits.is_empty() {
+            let mut sq = self.ring.submission();
+            let n = self.commits.len().min(sq.capacity() - sq.len());
+            // Safe because release_entries() keeps the entries alive while
+            // the kernel holds them. The queue has room for all n.
+            let pushed = unsafe { sq.push_multiple(&self.commits[..n]) };
+            debug_assert!(pushed.is_ok());
+            drop(sq);
+            self.commits.drain(..n);
+            // Their entries count as armed, because release_entries()
+            // submits anything still queued.
+            self.completions.armed += n;
+            if !self.commits.is_empty() {
+                submit(&mut self.ring)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Submit the commits and the rest of the queue. Only the worker may
+    /// call this.
+    fn submit_all(&mut self) -> io::Result<()> {
+        self.queue_commits()?;
+        submit(&mut self.ring)
+    }
+
+    /// Submit the commits and the rest of the queue, and wait for `want`
+    /// completions. Only the worker may call this.
+    fn submit_all_and_wait(&mut self, want: usize) -> io::Result<()> {
+        self.queue_commits()?;
+        submit_and_wait(&mut self.ring, want)
+    }
+
+    /// Whether anything waits for the worker to submit it.
+    #[cfg(feature = "async-io")]
+    fn has_queued(&mut self) -> bool {
+        !self.commits.is_empty() || !self.ring.submission().is_empty()
+    }
+
+    /// The ring of `state`, with the queued commits in its submission
+    /// queue, and its completions, which count the entries the kernel
+    /// holds.
+    fn into_parts(state: Mutex<RingState>) -> (FuseRing, Completions) {
+        let mut state = state.into_inner().unwrap_or_else(PoisonError::into_inner);
+        // Commits that a failed submit kept out of the queue never reach the
+        // kernel, and their entries don't count as armed.
+        let _ = state.queue_commits();
+        (state.ring, state.completions)
+    }
+}
 
 /// The completions of ring entries that a worker took off its ring and
-/// hasn't handled yet, and how many entries the kernel still holds.
+/// hasn't handled yet, how many entries the kernel still holds, and the
+/// zero-copy operations of the entries' requests.
 struct Completions {
     queue: VecDeque<(usize, i32)>,
-    nr_entries: usize,
     /// The number of entries whose command the kernel hasn't completed.
     armed: usize,
+    /// The zero-copy operation of each entry's request.
+    ops: Vec<ZeroCopyOp>,
+    /// The async worker loop, to wake when a request takes entry
+    /// completions or the stop off the ring.
+    waker: Option<Waker>,
+    /// Whether the poll on the stop signal completed.
+    stopped: bool,
+}
+
+/// The zero-copy operation that the request in an entry runs on the ring.
+#[derive(Clone, Default)]
+struct ZeroCopyOp {
+    /// How many operations the entry's requests started, modulo 2^31. A
+    /// request whose wait for its operation fails on the worker leaves it
+    /// running, and the count tells its late completion from that of the
+    /// next operation.
+    started: u32,
+    result: Option<i32>,
+    /// The request future that waits for the result.
+    waker: Option<Waker>,
+}
+
+impl ZeroCopyOp {
+    /// The `user_data` of the current operation of entry `idx`.
+    fn user_data(&self, idx: usize) -> u64 {
+        ZERO_COPY_FLAG | (self.started as u64) << 32 | idx as u64
+    }
 }
 
 impl Completions {
-    /// Completions for `nr_entries` entries, all of them armed.
-    fn new(nr_entries: usize) -> Self {
+    /// The completions of a worker whose `nr_entries` entries the kernel
+    /// holds.
+    fn new(nr_entries: usize) -> Completions {
         Completions {
             queue: VecDeque::new(),
-            nr_entries,
             armed: nr_entries,
+            ops: vec![ZeroCopyOp::default(); nr_entries],
+            waker: None,
+            stopped: false,
         }
     }
 
     /// Take all completions off `ring`. The entries' completions join the
-    /// queue, and the result of a zero-copy operation is returned.
-    fn receive(&mut self, ring: &mut FuseRing) -> Option<i32> {
-        let mut zero_copy = None;
+    /// queue, and the results of zero-copy operations go to their entries.
+    fn receive(&mut self, ring: &mut FuseRing) {
+        let queued = self.queue.len();
         for cqe in ring.completion() {
-            let idx = cqe.user_data() as usize;
-            if cqe.user_data() == ZERO_COPY_USER_DATA {
-                zero_copy = Some(cqe.result());
-            } else if idx < self.nr_entries {
+            let user_data = cqe.user_data();
+            if user_data & ZERO_COPY_FLAG != 0 {
+                let idx = user_data as u32 as usize;
+                // Nothing waits for the late completion of an abandoned
+                // operation.
+                if let Some(op) = self
+                    .ops
+                    .get_mut(idx)
+                    .filter(|op| op.user_data(idx) == user_data)
+                {
+                    op.result = Some(cqe.result());
+                    if let Some(waker) = op.waker.take() {
+                        waker.wake();
+                    }
+                }
+            } else if (user_data as usize) < self.ops.len() {
                 self.armed = self.armed.saturating_sub(1);
-                self.queue.push_back((idx, cqe.result()));
+                self.queue.push_back((user_data as usize, cqe.result()));
+            } else if user_data == STOP_USER_DATA {
+                // If the kernel can't arm the poll, only the end of the
+                // connection stops the worker, and the stopped workers wait
+                // for it.
+                match cqe.result() {
+                    res if res < 0 => warn!(
+                        "uring worker: waiting for the stop signal failed: {}",
+                        io::Error::from_raw_os_error(-res)
+                    ),
+                    _ => self.stopped = true,
+                }
             } else {
-                warn!("uring worker: CQE with unexpected user_data {}", idx);
+                warn!("uring worker: CQE with unexpected user_data {user_data}");
             }
         }
-        zero_copy
+        // queued() takes no waker once stopped.
+        if self.queue.len() > queued || self.stopped {
+            if let Some(waker) = self.waker.take() {
+                waker.wake();
+            }
+        }
     }
 }
 
@@ -1025,11 +1277,18 @@ enum ZeroCopyKind {
 /// pages. Completions of ring entries that arrive meanwhile join the
 /// worker's queue.
 struct ZeroCopyIo<'r> {
-    ring: Mutex<(&'r mut FuseRing, &'r mut Completions)>,
+    state: &'r Mutex<RingState>,
+    /// The worker whose ring this is.
+    worker: thread::ThreadId,
+    /// The index of the entry that holds the request.
+    idx: usize,
     slot: u16,
     /// The worker's memory file, which the copies through memory go
     /// through. The lock keeps two copies from using it at once.
-    bounce: Mutex<&'r BounceBuf>,
+    bounce: &'r Mutex<BounceBuf>,
+    /// The serving layer's counts, for the copies through memory.
+    #[cfg(test)]
+    counts: &'r ZeroCopyCounts,
 }
 
 /// The memory file that a worker's copies of zero-copy data through memory
@@ -1071,28 +1330,158 @@ impl BounceBuf {
 }
 
 impl ZeroCopyIo<'_> {
-    /// Run `sqe` on the ring and wait for its result.
-    fn run(&self, sqe: squeue::Entry) -> io::Result<usize> {
-        let sqe = squeue::Entry128::from(sqe.user_data(ZERO_COPY_USER_DATA));
-        let mut guard = self
-            .ring
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (ring, completions) = &mut *guard;
-        // Safe because the operation points at the registered buffer, which
-        // the kernel keeps until the entry commits, and the worker commits
-        // only after this returns.
-        while unsafe { ring.submission().push(&sqe) }.is_err() {
-            submit(ring)?;
-        }
-        loop {
-            submit_and_wait(ring, 1)?;
-            match completions.receive(ring) {
-                Some(res) if res < 0 => return Err(io::Error::from_raw_os_error(-res)),
-                Some(res) => return Ok(res as usize),
-                None => {}
+    /// Queue `sqe` on the ring as the next operation of the entry.
+    ///
+    /// A ring with `IORING_SETUP_SINGLE_ISSUER` refuses submissions from
+    /// other threads with EEXIST, and an operation queued there would wait
+    /// for the worker's next submit, after the request is done. So off the
+    /// worker, this fails with EEXIST before it queues `sqe`. It also fails
+    /// with EBUSY if the submission queue holds anything, because a submit
+    /// from this thread would send that too, see `RingState::commits`. Only
+    /// a failed or interrupted enter of the worker leaves entries there.
+    fn start(&self, state: &mut RingState, sqe: squeue::Entry) -> io::Result<()> {
+        if !self.on_worker() {
+            if state.ring.params().is_setup_single_issuer() {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            if !state.ring.submission().is_empty() {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
             }
         }
+        let op = &mut state.completions.ops[self.idx];
+        op.started = op.started.wrapping_add(1) & 0x7fff_ffff;
+        op.result = None;
+        op.waker = None;
+        let sqe = squeue::Entry128::from(sqe.user_data(op.user_data(self.idx)));
+        // Safe because the operation points at the registered buffer, which
+        // the kernel keeps until the entry commits, and the worker commits
+        // only after the request is done. A request waits for its operation
+        // even when its handler drops the future, see `PendingOp`.
+        while unsafe { state.ring.submission().push(&sqe) }.is_err() {
+            submit(&mut state.ring)?;
+        }
+        Ok(())
+    }
+
+    /// Run `sqe` on the ring and wait for its result, blocking the thread.
+    fn run(&self, sqe: squeue::Entry) -> io::Result<usize> {
+        let mut state = lock(self.state);
+        self.start(&mut state, sqe)?;
+        fixed_result(self.wait(&mut state)?)
+    }
+
+    /// Wait for the result of the entry's operation, taking completions
+    /// off the ring, and blocking the thread.
+    ///
+    /// Off the worker, this submits only the operation, not the worker's
+    /// commits, see `RingState::commits`. Only a failed or interrupted
+    /// enter of the worker leaves commits in the queue, and after a failed
+    /// one the loop stops serving. A failed wait off the worker aborts the
+    /// process. The worker waits for this thread, so it can't take the
+    /// result off the ring either, and the request would end while the
+    /// operation still uses the client pages. A ring with
+    /// `IORING_SETUP_DEFER_TASKRUN` fails every wait off the worker with
+    /// EEXIST.
+    fn wait(&self, state: &mut RingState) -> io::Result<i32> {
+        let on_worker = self.on_worker();
+        loop {
+            if let Some(res) = state.completions.ops[self.idx].result.take() {
+                return Ok(res);
+            }
+            let res = if on_worker {
+                state.submit_all_and_wait(1)
+            } else {
+                submit_and_wait(&mut state.ring, 1)
+            };
+            match res {
+                Ok(()) => {}
+                // A full completion queue, or memory that the kernel lacked
+                // for a moment, doesn't stop the next try.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {}
+                Err(e) if !on_worker => {
+                    error!(
+                        "uring worker: a zero-copy operation can't be waited for off the worker: {e}"
+                    );
+                    std::process::abort();
+                }
+                Err(e) => return Err(e),
+            }
+            state.receive();
+        }
+    }
+
+    /// Run `sqe` on the ring and wait for its result. The async worker loop
+    /// takes the result off the ring. On another thread, which the worker
+    /// waits for, this runs like `run()` and blocks that thread. Moved there
+    /// after the operation started, it waits for the result like `run()`,
+    /// see `wait()`. See `AsyncZeroCopyWriter`.
+    #[cfg(feature = "async-io")]
+    async fn run_async(&self, sqe: squeue::Entry) -> io::Result<usize> {
+        if !self.on_worker() {
+            return self.run(sqe);
+        }
+        {
+            let mut state = lock(self.state);
+            self.start(&mut state, sqe)?;
+            // Once queued, the operation runs on the client pages whether or
+            // not this submits it, so wait for it either way. The worker
+            // loop submits what is still queued, or stops on the error. The
+            // commits wait for the loop, so a failed enter here can't leave
+            // them where a scoped thread would send them.
+            if let Err(e) = submit(&mut state.ring) {
+                warn!("uring worker: submitting a zero-copy operation: {e}");
+                if let Some(waker) = state.completions.waker.take() {
+                    waker.wake();
+                }
+            }
+        }
+        let pending = PendingOp(self);
+        let res = std::future::poll_fn(|cx| {
+            let mut state = lock(self.state);
+            if let Some(res) = state.completions.ops[self.idx].result.take() {
+                return Poll::Ready(Ok(res));
+            }
+            // Moved to another thread while the operation runs.
+            if !self.on_worker() {
+                return Poll::Ready(self.wait(&mut state));
+            }
+            state.completions.ops[self.idx].waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+        std::mem::forget(pending);
+        fixed_result(res?)
+    }
+
+    fn on_worker(&self) -> bool {
+        current_thread() == self.worker
+    }
+}
+
+/// Waits for the zero-copy operation of a request that stops waiting for
+/// it, because its handler dropped the future. The operation goes on in the
+/// client pages, and the entry must not commit before it ends, or the client
+/// could reuse its pages while the operation still writes to them. The wait
+/// blocks the worker, which only a handler that gives up on an operation
+/// pays for. Forget it once the result is in.
+#[cfg(feature = "async-io")]
+struct PendingOp<'a, 'r>(&'a ZeroCopyIo<'r>);
+
+#[cfg(feature = "async-io")]
+impl Drop for PendingOp<'_, '_> {
+    fn drop(&mut self) {
+        // A failed wait leaves the operation running on the worker, and
+        // aborts off it.
+        let _ = self.0.wait(&mut lock(self.0.state));
+    }
+}
+
+/// The outcome of a fixed-buffer operation that completed with `res`.
+fn fixed_result(res: i32) -> io::Result<usize> {
+    if res < 0 {
+        Err(io::Error::from_raw_os_error(-res))
+    } else {
+        Ok(res as usize)
     }
 }
 
@@ -1118,16 +1507,41 @@ impl ZeroCopyIo<'_> {
         }
         Ok(())
     }
+
+    /// Read `count` bytes of `fd` at `off` into the client pages, starting
+    /// `pos` bytes into them.
+    fn read_fixed(&self, pos: usize, fd: RawFd, count: usize, off: u64) -> squeue::Entry {
+        opcode::ReadFixed::new(types::Fd(fd), pos as *mut u8, fixed_len(count), self.slot)
+            .offset(off)
+            .build()
+    }
+
+    /// Write `count` bytes of the client pages, starting `pos` bytes into
+    /// them, to `fd` at `off`, or at its position if `off` is `None`.
+    fn write_fixed(&self, pos: usize, fd: RawFd, count: usize, off: Option<u64>) -> squeue::Entry {
+        // Offset u64::MAX, the kernel's -1, writes at the file's position.
+        let off = off.unwrap_or(u64::MAX);
+        opcode::WriteFixed::new(types::Fd(fd), pos as *const u8, fixed_len(count), self.slot)
+            .offset(off)
+            .build()
+    }
 }
 
+#[cfg_attr(feature = "async-io", async_trait::async_trait)]
 impl ZeroCopySink for ZeroCopyIo<'_> {
     fn read_from_file(&self, pos: usize, fd: RawFd, count: usize, off: u64) -> io::Result<usize> {
-        let buf = pos as *mut u8;
-        self.run(
-            opcode::ReadFixed::new(types::Fd(fd), buf, fixed_len(count), self.slot)
-                .offset(off)
-                .build(),
-        )
+        self.run(self.read_fixed(pos, fd, count, off))
+    }
+
+    #[cfg(feature = "async-io")]
+    async fn async_read_from_file(
+        &self,
+        pos: usize,
+        fd: RawFd,
+        count: usize,
+        off: u64,
+    ) -> io::Result<usize> {
+        self.run_async(self.read_fixed(pos, fd, count, off)).await
     }
 
     fn write_from_memory(&self, pos: usize, data: &[u8]) -> io::Result<()> {
@@ -1149,13 +1563,10 @@ impl ZeroCopySink for ZeroCopyIo<'_> {
         fill: &mut dyn FnMut(&mut [u8]) -> io::Result<usize>,
     ) -> io::Result<usize> {
         #[cfg(test)]
-        ZERO_COPY_BOUNCES.fetch_add(1, Ordering::Relaxed);
+        self.counts.bounces.fetch_add(1, Ordering::Relaxed);
         // Through the memory file into the client pages, which only
         // fixed-buffer operations reach.
-        let bounce = self
-            .bounce
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bounce = lock(self.bounce);
         // Safe because this holds the lock.
         let pages = unsafe { bounce.pages() };
         let len = count.min(pages.len());
@@ -1165,6 +1576,7 @@ impl ZeroCopySink for ZeroCopyIo<'_> {
     }
 }
 
+#[cfg_attr(feature = "async-io", async_trait::async_trait)]
 impl ZeroCopySource for ZeroCopyIo<'_> {
     fn write_to_file(
         &self,
@@ -1173,14 +1585,18 @@ impl ZeroCopySource for ZeroCopyIo<'_> {
         count: usize,
         off: Option<u64>,
     ) -> io::Result<usize> {
-        let buf = pos as *const u8;
-        // Offset u64::MAX, the kernel's -1, writes at the file's position.
-        let off = off.unwrap_or(u64::MAX);
-        self.run(
-            opcode::WriteFixed::new(types::Fd(fd), buf, fixed_len(count), self.slot)
-                .offset(off)
-                .build(),
-        )
+        self.run(self.write_fixed(pos, fd, count, off))
+    }
+
+    #[cfg(feature = "async-io")]
+    async fn async_write_to_file(
+        &self,
+        pos: usize,
+        fd: RawFd,
+        count: usize,
+        off: Option<u64>,
+    ) -> io::Result<usize> {
+        self.run_async(self.write_fixed(pos, fd, count, off)).await
     }
 
     fn read_to_memory(
@@ -1190,13 +1606,10 @@ impl ZeroCopySource for ZeroCopyIo<'_> {
         take: &mut dyn FnMut(&[u8]) -> io::Result<usize>,
     ) -> io::Result<usize> {
         #[cfg(test)]
-        ZERO_COPY_BOUNCES.fetch_add(1, Ordering::Relaxed);
+        self.counts.bounces.fetch_add(1, Ordering::Relaxed);
         // From the client pages into the memory file, then to `take`
         // through the mapping.
-        let bounce = self
-            .bounce
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bounce = lock(self.bounce);
         let len = count.min(bounce.map.size());
         let n = self.write_to_file(pos, bounce.fd(), len, Some(0))?.min(len);
         // Safe because this holds the lock, and the kernel is done writing
@@ -1267,8 +1680,29 @@ struct Request<'a> {
     reader: Reader<'a, ()>,
     writer: UringWriter<'a, ()>,
     /// How the client pages of a zero-copy request move its data. The
-    /// caller attaches them to the reader or the writer.
+    /// caller attaches them with `with_zero_copy()`.
     zero_copy: Option<ZeroCopyKind>,
+}
+
+impl<'a> Request<'a> {
+    /// The request's unique id, reply body capacity, reader and writer,
+    /// with the client pages of a zero-copy request attached through
+    /// `zc_io`.
+    fn with_zero_copy(
+        self,
+        zc_io: Option<&'a ZeroCopyIo<'_>>,
+    ) -> (u64, usize, Reader<'a, ()>, UringWriter<'a, ()>) {
+        let (reader, writer) = match (self.zero_copy, zc_io) {
+            (Some(ZeroCopyKind::Write { len }), Some(io)) => {
+                (self.reader.with_zero_copy(io, len), self.writer)
+            }
+            (Some(ZeroCopyKind::Read { cap }), Some(io)) => {
+                (self.reader, self.writer.with_zero_copy(io, cap))
+            }
+            _ => (self.reader, self.writer),
+        };
+        (self.unique, self.reply_cap, reader, writer)
+    }
 }
 
 /// One ring entry: the memory areas the kernel reads and writes, plus a scratch
@@ -1530,7 +1964,7 @@ impl UringEntry {
 
 /// The function a worker thread runs: `UringWorker::run()`, or
 /// `UringWorker::run_async()` for asynchronous handlers.
-type RunFn<F> = fn(UringWorker<F>, Arc<AtomicBool>, Sender<io::Result<()>>) -> io::Result<()>;
+type RunFn<F> = fn(UringWorker<F>, StopSignal, Sender<io::Result<()>>) -> io::Result<()>;
 
 /// Prepare the body of the thread that serves the requests the kernel sends
 /// through `/dev/fuse`: `UringFuseServing::fallback_sync()`, or
@@ -1540,7 +1974,7 @@ type RunFn<F> = fn(UringWorker<F>, Arc<AtomicBool>, Sender<io::Result<()>>) -> i
 type FallbackFn<F> = fn(
     &mut FuseSession,
     Arc<Server<F>>,
-    Arc<AtomicBool>,
+    &mut WorkerSet,
 ) -> Result<Box<dyn FnOnce(Sender<()>) + Send>>;
 
 /// One io_uring based serving thread, holding ring entries of several
@@ -1556,12 +1990,17 @@ struct UringWorker<F: FileSystem + Send + Sync + 'static> {
     pools: Option<Arc<BufPools>>,
     /// The memory file that copies of zero-copy data through memory go
     /// through, if the queues have zero-copy.
-    bounce: Option<BounceBuf>,
+    bounce: Option<Mutex<BounceBuf>>,
     /// The registration rounds that all workers take part in.
     rounds: Arc<RegisterRounds>,
     server: Arc<Server<F>>,
     /// Ends the connection when the worker fails.
     abort: Arc<ConnectionAbort>,
+    /// Lets the workers end the connection once all have stopped.
+    barrier: Arc<StopBarrier>,
+    /// The zero-copy counts that all workers of the connection add to.
+    #[cfg(test)]
+    zero_copy_counts: Arc<ZeroCopyCounts>,
 }
 
 /// Lets the workers register their entries in rounds, see
@@ -1616,10 +2055,7 @@ impl RegisterRounds {
     fn fail(&self) {
         // This runs while a panic unwinds, so it must not panic on a
         // poisoned lock.
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .failed = true;
+        lock(&self.state).failed = true;
         self.cv.notify_all();
     }
 }
@@ -1664,17 +2100,107 @@ impl ConnectionAbort {
     }
 
     /// End the connection, unless another worker did.
-    fn abort(&self) {
+    fn abort(&self) -> io::Result<()> {
         if self.done.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(());
         }
         let Some(path) = &self.path else {
-            error!("uring: can't end the FUSE connection without fusectl, unmount it by hand");
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "fusectl isn't mounted",
+            ));
         };
-        if let Err(e) = std::fs::write(path, b"1") {
+        std::fs::write(path, b"1")
+    }
+
+    /// End the connection after a worker failed while it was up.
+    fn abort_failed(&self) {
+        if let Err(e) = self.abort() {
             error!("uring: can't end the FUSE connection, unmount it by hand: {e}");
         }
+    }
+}
+
+/// Holds stopped workers back from releasing their entries until no worker
+/// serves anymore. The kernel keeps the entries until the connection ends,
+/// and the connection of a busy mount outlives the unmount. So once the
+/// workers have served the requests they took, the last one to stop ends
+/// such a connection, like closing `/dev/fuse` ends a classic one.
+///
+/// Every worker leaves, also when it fails before serving, see
+/// `BarrierGuard`. A worker that never starts can't leave, but then no
+/// worker serves either, because the registration rounds fail.
+struct StopBarrier {
+    state: Mutex<BarrierState>,
+    cv: Condvar,
+}
+
+struct BarrierState {
+    /// The number of workers that haven't left.
+    serving: usize,
+    /// Whether a worker took the stop off its ring. The serving layer sets
+    /// the exit flag before it unmounts, but stops the signal only after.
+    stopped: bool,
+}
+
+impl StopBarrier {
+    fn new(workers: usize) -> StopBarrier {
+        StopBarrier {
+            state: Mutex::new(BarrierState {
+                serving: workers,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Leave as a worker that took the stop off its ring if `stopped`. The
+    /// last worker to leave ends the connection if a worker stopped and
+    /// `fd` finds the connection up. A stopped worker then waits until all
+    /// workers have left.
+    fn leave(&self, stopped: bool, fd: &File, abort: &ConnectionAbort) {
+        // This runs while a panic unwinds too, so it must not panic on a
+        // poisoned lock.
+        let mut state = lock(&self.state);
+        state.serving -= 1;
+        state.stopped |= stopped;
+        if state.serving == 0 {
+            if state.stopped && !crate::linux_session::is_torn_down(fd) {
+                if let Err(e) = abort.abort() {
+                    warn!("uring: can't end the FUSE connection that outlived the unmount: {e}");
+                }
+            }
+            self.cv.notify_all();
+        }
+        if stopped {
+            let _state = self
+                .cv
+                .wait_while(state, |s| s.serving > 0)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// A worker's place at the `StopBarrier`, which it leaves when the guard
+/// drops, without waiting unless `leave()` says it stopped.
+struct BarrierGuard<'a> {
+    barrier: &'a StopBarrier,
+    fd: &'a File,
+    abort: &'a ConnectionAbort,
+    stopped: bool,
+}
+
+impl BarrierGuard<'_> {
+    /// Leave once done serving, as a worker that took the stop off its ring
+    /// if `stopped`.
+    fn leave(mut self, stopped: bool) {
+        self.stopped = stopped;
+    }
+}
+
+impl Drop for BarrierGuard<'_> {
+    fn drop(&mut self) {
+        self.barrier.leave(self.stopped, self.fd, self.abort);
     }
 }
 
@@ -1682,7 +2208,7 @@ impl ConnectionAbort {
 /// was up. Commands fail with ENOTCONN, ENODEV or ECANCELED once it ended,
 /// also through an unmount from outside, and its minor number may then
 /// belong to a new connection already.
-fn failed_while_connected(result: &io::Result<()>, exit: &AtomicBool) -> bool {
+fn failed_while_connected(result: &io::Result<()>, exit: &StopSignal) -> bool {
     match result {
         Ok(()) => false,
         Err(e)
@@ -1693,17 +2219,28 @@ fn failed_while_connected(result: &io::Result<()>, exit: &AtomicBool) -> bool {
         {
             false
         }
-        Err(_) => !exit.load(Ordering::Relaxed),
+        Err(_) => !exit.is_stopped(),
     }
 }
 
 impl<F: FileSystem + Send + Sync + 'static> UringWorker<F> {
+    /// The worker's place at the stop barrier.
+    fn barrier_guard(&self) -> BarrierGuard<'_> {
+        BarrierGuard {
+            barrier: &self.barrier,
+            fd: &self.fd,
+            abort: &self.abort,
+            stopped: false,
+        }
+    }
+
     /// Create the worker's ring and entries and register the entries,
     /// reporting the outcome through `ready_tx`. The kernel holds all
-    /// entries afterwards. `prepare` runs on the new ring before the
-    /// registration, and its failure fails the setup.
+    /// entries afterwards, and the ring polls `stop`. `prepare` runs on the
+    /// new ring before the registration, and its failure fails the setup.
     fn setup<T>(
         &self,
+        stop: &StopSignal,
         ready_tx: &Sender<io::Result<()>>,
         prepare: impl FnOnce(&FuseRing) -> io::Result<T>,
     ) -> io::Result<(FuseRing, Vec<UringEntry>, T)> {
@@ -1713,8 +2250,10 @@ impl<F: FileSystem + Send + Sync + 'static> UringWorker<F> {
         let fail = |e: &io::Error| {
             let _ = ready_tx.send(Err(io::Error::other(e.to_string())));
         };
-        let created = self.create_ring().and_then(|ring| {
+        let created = self.create_ring().and_then(|mut ring| {
             let prepared = prepare(&ring)?;
+            // The first registration round submits the poll.
+            poll_stop(&mut ring, stop)?;
             Ok((ring, prepared))
         });
         let (mut ring, prepared) = match created {
@@ -1821,48 +2360,61 @@ impl<F: FileSystem + Send + Sync + 'static> UringWorker<F> {
         Ok(())
     }
 
-    fn run(self, exit: Arc<AtomicBool>, ready_tx: Sender<io::Result<()>>) -> io::Result<()> {
-        let (mut ring, mut entries, ()) = self.setup(&ready_tx, |_| Ok(()))?;
+    fn run(self, exit: StopSignal, ready_tx: Sender<io::Result<()>>) -> io::Result<()> {
+        let barrier = self.barrier_guard();
+        let (ring, mut entries, ()) = self.setup(&exit, &ready_tx, |_| Ok(()))?;
         let fd = self.fd.as_raw_fd();
+        let state = RingState::new(ring, entries.len());
         // A handler that panics stops the worker like an error, and the
         // panic goes on once the kernel has given the entries back.
         let mut panic = None;
 
-        let mut completions = Completions::new(entries.len());
         let result = 'serve: loop {
-            if let Err(e) = submit_and_wait(&mut ring, 1) {
-                break 'serve Err(e);
+            {
+                let mut state = lock(&state);
+                if let Err(e) = state.submit_all_and_wait(1) {
+                    break 'serve Err(e);
+                }
+                state.receive();
             }
-            // A zero-copy operation whose wait failed in ZeroCopyIo::run()
-            // completes late, with nothing left to do.
-            completions.receive(&mut ring);
 
-            while let Some((idx, res)) = completions.queue.pop_front() {
+            loop {
+                // A request's zero-copy operation may take more completions
+                // off the ring, which join the queue. The lock is released
+                // before the request runs.
+                let (idx, res) = {
+                    let mut state = lock(&state);
+                    match state.completions.queue.pop_front() {
+                        Some(next) => next,
+                        // Once stopped, the worker has served the requests
+                        // it took.
+                        None if state.completions.stopped => break 'serve state.submit_all(),
+                        // The wait at the top of the loop submits the
+                        // commits.
+                        None => break,
+                    }
+                };
                 let entry = &mut entries[idx];
                 if res < 0 {
                     break 'serve stop_result(&exit, res);
                 }
 
                 let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.process(entry, &mut ring, &mut completions)
+                    self.process(entry, idx, &state)
                 }));
                 if let Some(payload) = settle(entry, served) {
                     panic = Some(payload);
                     break 'serve Err(io::Error::other("a request handler panicked"));
                 }
-                if let Err(e) = push_commit(&mut ring, fd, entry, idx) {
-                    break 'serve Err(e);
-                }
-                // Count the commit once it is queued, because
-                // release_entries() submits anything still queued.
-                completions.armed += 1;
+                lock(&state).commit(fd, entry, idx);
             }
-            // The wait at the top of the loop submits the queued commits.
         };
         // The kernel gives the entries back once the connection ends.
         if failed_while_connected(&result, &exit) {
-            self.abort.abort();
+            self.abort.abort_failed();
         }
+        let (ring, completions) = RingState::into_parts(state);
+        barrier.leave(completions.stopped);
         release_entries(ring, entries, completions);
         if let Some(payload) = panic {
             error!("uring worker: a request handler panicked");
@@ -1871,50 +2423,50 @@ impl<F: FileSystem + Send + Sync + 'static> UringWorker<F> {
         result
     }
 
-    /// Serve the request delivered into `entry` and stage its reply there.
+    /// The zero-copy IO of the request in the entry at index `idx`, whose
+    /// buffer table slot is `slot`, on the ring in `state`.
+    fn zero_copy_io<'r>(
+        &'r self,
+        slot: Option<u16>,
+        idx: usize,
+        state: &'r Mutex<RingState>,
+    ) -> Result<ZeroCopyIo<'r>> {
+        let (Some(slot), Some(bounce)) = (slot, self.bounce.as_ref()) else {
+            return Err(SessionFailure(
+                "uring: zero-copy request on a worker without zero-copy".into(),
+            ));
+        };
+        #[cfg(test)]
+        self.zero_copy_counts
+            .requests
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(ZeroCopyIo {
+            state,
+            worker: current_thread(),
+            idx,
+            slot,
+            bounce,
+            #[cfg(test)]
+            counts: &self.zero_copy_counts,
+        })
+    }
+
+    /// Serve the request delivered into `entry`, at index `idx`, and stage
+    /// its reply there.
     ///
     /// The client pages of a zero-copy request stay with the kernel, and
-    /// fixed-buffer operations on `ring` move the data between them and the
-    /// file. Ring completions that arrive meanwhile go to `completions`.
-    fn process(
-        &self,
-        entry: &mut UringEntry,
-        ring: &mut FuseRing,
-        completions: &mut Completions,
-    ) -> Result<()> {
+    /// fixed-buffer operations on the ring in `state` move the data between
+    /// them and the file.
+    fn process(&self, entry: &mut UringEntry, idx: usize, state: &Mutex<RingState>) -> Result<()> {
         let slot = entry.zero_copy_slot;
-        let Some(Request {
-            unique,
-            reply_cap,
-            reader,
-            writer,
-            zero_copy,
-        }) = entry.request()?
-        else {
+        let Some(request) = entry.request()? else {
             return Ok(());
         };
-        let zc_io;
-        let (reader, writer) = match zero_copy {
-            None => (reader, writer),
-            Some(kind) => {
-                let (Some(slot), Some(bounce)) = (slot, self.bounce.as_ref()) else {
-                    return Err(SessionFailure(
-                        "uring: zero-copy request on a worker without zero-copy".into(),
-                    ));
-                };
-                #[cfg(test)]
-                ZERO_COPY_REQUESTS.fetch_add(1, Ordering::Relaxed);
-                zc_io = ZeroCopyIo {
-                    ring: Mutex::new((ring, completions)),
-                    slot,
-                    bounce: Mutex::new(bounce),
-                };
-                match kind {
-                    ZeroCopyKind::Write { len } => (reader.with_zero_copy(&zc_io, len), writer),
-                    ZeroCopyKind::Read { cap } => (reader, writer.with_zero_copy(&zc_io, cap)),
-                }
-            }
-        };
+        let zc_io = request
+            .zero_copy
+            .map(|_| self.zero_copy_io(slot, idx, state))
+            .transpose()?;
+        let (unique, reply_cap, reader, writer) = request.with_zero_copy(zc_io.as_ref());
         let total = self
             .server
             .handle_message(reader, writer, None, None)
@@ -1935,6 +2487,21 @@ fn submit(ring: &mut FuseRing) -> io::Result<()> {
     }
 }
 
+/// Queue a poll on the eventfd of `stop`, which completes with
+/// `STOP_USER_DATA` once the signal stops.
+fn poll_stop(ring: &mut FuseRing, stop: &StopSignal) -> io::Result<()> {
+    let event = stop
+        .event()
+        .ok_or_else(|| io::Error::other("the stop signal has no eventfd"))?;
+    let sqe = opcode::PollAdd::new(types::Fd(event.as_raw_fd()), libc::POLLIN as u32)
+        .build()
+        .user_data(STOP_USER_DATA);
+    // Safe because a poll has no buffer, and the kernel holds a reference
+    // to the eventfd while it waits.
+    unsafe { ring.submission().push(&squeue::Entry128::from(sqe)) }
+        .map_err(|_| io::Error::other("submission queue full"))
+}
+
 /// Submit what is queued on `ring` and wait for `want` completions, retrying
 /// when a signal interrupts the wait.
 fn submit_and_wait(ring: &mut FuseRing, want: usize) -> io::Result<()> {
@@ -1951,14 +2518,15 @@ fn submit_and_wait(ring: &mut FuseRing, want: usize) -> io::Result<()> {
 impl<F: AsyncFileSystem + Send + Sync + 'static> UringWorker<F> {
     /// Serve requests with the asynchronous handlers, each in its own
     /// future, on an async runtime of this thread.
-    fn run_async(self, exit: Arc<AtomicBool>, ready_tx: Sender<io::Result<()>>) -> io::Result<()> {
+    fn run_async(self, exit: StopSignal, ready_tx: Sender<io::Result<()>>) -> io::Result<()> {
         // Create the runtime and register the ring fd with it before the
         // registration, so a failure fails the constructor and can't free
         // entries the kernel holds. Runtime::new() panics on failure. That
         // has to become an error here, because the other workers keep the
         // ready channel open and the constructor would never see this
         // thread exit.
-        let (mut ring, entries, (runtime, ring_ready)) = self.setup(&ready_tx, |ring| {
+        let barrier = self.barrier_guard();
+        let (ring, entries, (runtime, ring_ready)) = self.setup(&exit, &ready_tx, |ring| {
             let runtime = std::panic::catch_unwind(Runtime::new)
                 .map_err(|_| io::Error::other("failed to create the async runtime"))?;
             // Safe because the AsyncFd is dropped in serve_async(), before
@@ -1970,19 +2538,15 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringWorker<F> {
                 .map_err(io::Error::from)?;
             Ok((runtime, ring_ready))
         })?;
-        let mut completions = Completions::new(entries.len());
+        let state = RingState::new(ring, entries.len());
         let mut entries: Vec<Option<UringEntry>> = entries.into_iter().map(Some).collect();
         // Like run(), the worker goes on with a handler's panic once the
         // kernel has given the entries back.
         let mut panic = None;
-        let result = runtime.block_on(self.serve_async(
-            &mut ring,
-            ring_ready,
-            &mut entries,
-            &mut completions,
-            &exit,
-            &mut panic,
-        ));
+        let result =
+            runtime.block_on(self.serve_async(&state, ring_ready, &mut entries, &exit, &mut panic));
+        let (ring, completions) = RingState::into_parts(state);
+        barrier.leave(completions.stopped);
         release_entries(ring, entries.into_iter().flatten().collect(), completions);
         if let Some(payload) = panic {
             error!("uring worker: a request handler panicked");
@@ -2002,27 +2566,33 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringWorker<F> {
     /// the commits in one `io_uring_enter()`. It lets the runtime park every
     /// `PARK_AFTER_REQUESTS` requests.
     ///
-    /// Tearing the connection down fails the commands of the armed entries,
-    /// which stops the loop. While no entry is armed, no command can fail,
-    /// so the loop checks `exit` every `EXIT_POLL` instead.
+    /// The loop stops once the poll on the stop signal completes, or when
+    /// tearing the connection down fails the command of an armed entry.
     async fn serve_async(
         &self,
-        ring: &mut FuseRing,
+        state: &Mutex<RingState>,
         ring_ready: AsyncFd<RawFd>,
         entries: &mut [Option<UringEntry>],
-        completions: &mut Completions,
-        exit: &AtomicBool,
+        exit: &StopSignal,
         panic: &mut Option<Box<dyn std::any::Any + Send>>,
     ) -> io::Result<()> {
         let fd = self.fd.as_raw_fd();
-        let server = &*self.server;
         let mut inflight = FuturesUnordered::new();
+        let mut completed = VecDeque::new();
         // The requests taken since the last park().
         let mut taken = 0;
 
         let result = 'serve: loop {
-            completions.receive(ring);
-            while let Some((idx, res)) = completions.queue.pop_front() {
+            let stopped = {
+                let mut state = lock(state);
+                // The loop takes these completions itself, so it needn't
+                // wake up for them.
+                state.completions.waker = None;
+                state.receive();
+                std::mem::swap(&mut state.completions.queue, &mut completed);
+                state.completions.stopped
+            };
+            while let Some((idx, res)) = completed.pop_front() {
                 let Some(mut entry) = entries[idx].take() else {
                     break 'serve Err(io::Error::other(format!(
                         "completion for entry {idx}, which a handler holds"
@@ -2033,18 +2603,27 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringWorker<F> {
                     break 'serve stop_result(exit, res);
                 }
                 inflight.push(async move {
-                    let served = std::panic::AssertUnwindSafe(process_async(server, &mut entry))
-                        .catch_unwind()
-                        .await;
+                    let served =
+                        std::panic::AssertUnwindSafe(self.process_async(&mut entry, idx, state))
+                            .catch_unwind()
+                            .await;
                     let caught = settle(&mut entry, served);
                     (idx, entry, caught)
                 });
                 taken += 1;
             }
-            if !ring.submission().is_empty() {
-                if let Err(e) = submit(ring) {
-                    break 'serve Err(e);
+            {
+                let mut state = lock(state);
+                if state.has_queued() {
+                    if let Err(e) = state.submit_all() {
+                        break 'serve Err(e);
+                    }
                 }
+            }
+            // The requests delivered before the stop finish in the drain
+            // below.
+            if stopped {
+                break 'serve Ok(());
             }
             if taken >= PARK_AFTER_REQUESTS {
                 taken = 0;
@@ -2064,15 +2643,16 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringWorker<F> {
                             *panic = Some(payload);
                             break 'serve Err(io::Error::other("a request handler panicked"));
                         }
-                        let pushed = push_commit(ring, fd, &entry, idx);
+                        lock(state).commit(fd, &entry, idx);
                         entries[idx] = Some(entry);
-                        if let Err(e) = pushed {
-                            break 'serve Err(e);
-                        }
-                        completions.armed += 1;
+                        // Polling the other requests takes the lock too.
                         done = inflight.next().now_or_never().flatten();
                     }
                 }
+                // Entry completions or the stop that a request took off the
+                // ring, or a zero-copy operation that a request couldn't
+                // submit.
+                () = queued(state) => {}
                 ready = ring_ready.readable() => match ready {
                     // Clear the readiness before draining the completion
                     // queue at the top of the loop, so a completion that
@@ -2080,42 +2660,49 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringWorker<F> {
                     Ok(mut guard) => guard.clear_ready(),
                     Err(e) => break 'serve Err(e),
                 },
-                // Lazy, because select! builds the futures of disabled
-                // branches too.
-                _ = async { tokio::time::sleep(EXIT_POLL).await }, if completions.armed == 0 => {
-                    if exit.load(Ordering::Relaxed) {
-                        break 'serve Ok(());
-                    }
-                }
             }
         };
 
         // A failed worker ends the connection now, so the requests on its
         // queues don't wait for it, and the kernel gives its entries back.
         if failed_while_connected(&result, exit) {
-            self.abort.abort();
+            self.abort.abort_failed();
         }
 
         // Let the requests in flight finish before release_entries() can
         // free their entries, because a handler may have a read into its
         // entry pending in the kernel. Their replies still go out if the
         // connection is up. Handlers that don't finish in time are leaked
-        // with their entries, so a stuck one can't hang the shutdown.
+        // with their entries, so a stuck one can't hang the shutdown. The
+        // results of their zero-copy operations still come off the ring.
         let drain = async {
-            while let Some((idx, entry, caught)) = inflight.next().await {
-                if let Some(payload) = caught {
-                    std::mem::forget(entry);
-                    panic.get_or_insert(payload);
-                    continue;
+            loop {
+                tokio::select! {
+                    biased;
+                    done = inflight.next() => {
+                        let Some((idx, entry, caught)) = done else { break };
+                        if let Some(payload) = caught {
+                            std::mem::forget(entry);
+                            panic.get_or_insert(payload);
+                            continue;
+                        }
+                        let mut state = lock(state);
+                        state.commit(fd, &entry, idx);
+                        let _ = state.submit_all();
+                        entries[idx] = Some(entry);
+                    }
+                    ready = ring_ready.readable() => {
+                        // Without the ring, the waiting requests can't
+                        // finish, and the code below leaks them.
+                        let Ok(mut guard) = ready else { break };
+                        guard.clear_ready();
+                        lock(state).receive();
+                    }
                 }
-                if push_commit(ring, fd, &entry, idx).is_ok() {
-                    completions.armed += 1;
-                    let _ = submit(ring);
-                }
-                entries[idx] = Some(entry);
             }
         };
-        if tokio::time::timeout(DRAIN_TIMEOUT, drain).await.is_err() {
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+        if !inflight.is_empty() {
             warn!(
                 "uring worker: leaking {} requests whose handlers didn't finish",
                 inflight.len()
@@ -2124,6 +2711,51 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringWorker<F> {
         }
         result
     }
+
+    /// Serve the request delivered into `entry`, at index `idx`, with the
+    /// asynchronous handlers, like `process()`.
+    async fn process_async(
+        &self,
+        entry: &mut UringEntry,
+        idx: usize,
+        state: &Mutex<RingState>,
+    ) -> Result<()> {
+        let slot = entry.zero_copy_slot;
+        let Some(request) = entry.request()? else {
+            return Ok(());
+        };
+        let zc_io = request
+            .zero_copy
+            .map(|_| self.zero_copy_io(slot, idx, state))
+            .transpose()?;
+        let (unique, reply_cap, reader, writer) = request.with_zero_copy(zc_io.as_ref());
+        // Safe because the reader and writer borrow `entry`, which the
+        // request future owns, and the worker never drops a request future
+        // before it completes. A future whose poll panicked is dropped, but
+        // its entry is leaked.
+        let total = unsafe { self.server.async_handle_message(reader, writer, None, None) }
+            .await
+            .map_err(|e| {
+                SessionFailure(format!("uring: handle message unique 0x{unique:x}: {e}"))
+            })?;
+        entry.finish(unique, reply_cap, total)
+    }
+}
+
+/// Wait until the queue in `state` holds entry completions, its ring
+/// operations to submit, or the stop.
+#[cfg(feature = "async-io")]
+async fn queued(state: &Mutex<RingState>) {
+    std::future::poll_fn(|cx| {
+        let mut state = lock(state);
+        if state.completions.queue.is_empty() && !state.has_queued() && !state.completions.stopped {
+            state.completions.waker = Some(cx.waker().clone());
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await
 }
 
 /// How many requests an async worker takes before it lets its runtime park
@@ -2140,40 +2772,6 @@ const PARK_AFTER_REQUESTS: usize = 64;
 /// How long a stopping async worker waits for its handlers to finish.
 #[cfg(feature = "async-io")]
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How often an async worker without armed entries checks whether the
-/// serving layer is stopping.
-#[cfg(feature = "async-io")]
-const EXIT_POLL: Duration = Duration::from_millis(100);
-
-#[cfg(feature = "async-io")]
-async fn process_async<F: AsyncFileSystem + Sync>(
-    server: &Server<F>,
-    entry: &mut UringEntry,
-) -> Result<()> {
-    let Some(Request {
-        unique,
-        reader,
-        writer,
-        zero_copy,
-        reply_cap,
-    }) = entry.request()?
-    else {
-        return Ok(());
-    };
-    if zero_copy.is_some() {
-        return Err(SessionFailure(
-            "uring: zero-copy request on an async worker".into(),
-        ));
-    }
-    // Safe because the reader and writer borrow `entry`, which the request
-    // future owns, and the worker never drops a request future before it
-    // completes.
-    let total = unsafe { server.async_handle_message(reader, writer, None, None) }
-        .await
-        .map_err(|e| SessionFailure(format!("uring: handle message unique 0x{unique:x}: {e}")))?;
-    entry.finish(unique, reply_cap, total)
-}
 
 /// Stage an EIO reply in `entry` if its handler failed, and return the
 /// panic payload if it panicked.
@@ -2196,33 +2794,11 @@ fn settle(
 /// the serving layer is stopping, which fails the commands as it tears the
 /// connection down, and the error otherwise. A failed command leaves the
 /// entry in an undefined state, so the worker stops instead of guessing.
-fn stop_result(exit: &AtomicBool, res: i32) -> io::Result<()> {
-    if exit.load(Ordering::Relaxed) {
+fn stop_result(exit: &StopSignal, res: i32) -> io::Result<()> {
+    if exit.is_stopped() {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(-res))
-    }
-}
-
-/// Queue the `COMMIT_AND_FETCH` for the entry at `idx`, which hands its
-/// staged reply to the kernel and registers it for the next request.
-fn push_commit(ring: &mut FuseRing, fd: RawFd, entry: &UringEntry, idx: usize) -> io::Result<()> {
-    let commit_id = entry.header().ring_ent_in_out.commit_id;
-    let sqe = entry.cmd_sqe(
-        fd,
-        FUSE_IO_URING_CMD_COMMIT_AND_FETCH,
-        commit_id,
-        idx as u64,
-    );
-    loop {
-        // Safe because release_entries() keeps the entries alive while the
-        // kernel holds them.
-        if unsafe { ring.submission().push(&sqe) }.is_ok() {
-            return Ok(());
-        }
-        // The submission queue can never hold more outstanding commits than
-        // completed entries, so submitting must eventually make room.
-        submit(ring)?;
     }
 }
 
@@ -2239,11 +2815,8 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 /// arrive within `RELEASE_TIMEOUT`, leak the entries instead of freeing
 /// memory the kernel may still write to.
 fn release_entries(mut ring: FuseRing, entries: Vec<UringEntry>, completions: Completions) {
-    let Completions {
-        nr_entries,
-        mut armed,
-        ..
-    } = completions;
+    let nr_entries = completions.ops.len();
+    let mut armed = completions.armed;
     let deadline = Instant::now() + RELEASE_TIMEOUT;
     while armed > 0 {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -2297,6 +2870,9 @@ pub struct UringFuseServing<F: FileSystem + Send + Sync + 'static> {
     /// Whether the queues have zero-copy.
     #[cfg(test)]
     zero_copy: bool,
+    /// The zero-copy counts of the workers.
+    #[cfg(test)]
+    zero_copy_counts: Arc<ZeroCopyCounts>,
     _fs: std::marker::PhantomData<F>,
 }
 
@@ -2404,8 +2980,11 @@ impl<F: FileSystem + Send + Sync + 'static> UringFuseServing<F> {
         // Build one worker per entry set, cloning the fuse fd up front so
         // cloning failures are reported before any thread is spawned.
         let abort = Arc::new(ConnectionAbort::new(session.mountpoint()));
+        let barrier = Arc::new(StopBarrier::new(workers));
         let nr_rounds = spread.iter().flatten().map(|&(_, round)| round + 1).max();
         let rounds = Arc::new(RegisterRounds::new(workers, nr_rounds.unwrap_or(1)));
+        #[cfg(test)]
+        let zero_copy_counts = Arc::new(ZeroCopyCounts::default());
         let mut worker_list = Vec::with_capacity(workers);
         for entries in spread {
             worker_list.push(UringWorker {
@@ -2417,19 +2996,26 @@ impl<F: FileSystem + Send + Sync + 'static> UringFuseServing<F> {
                 pools: pools.clone(),
                 // Zero-copy comes only with buffer pools.
                 bounce: match pools.as_ref().filter(|_| zero_copy) {
-                    Some(pools) => Some(BounceBuf::new(pools.buf_size).map_err(|e| {
-                        SessionFailure(format!("uring: creating the zero-copy memory file: {e}"))
-                    })?),
+                    Some(pools) => {
+                        Some(Mutex::new(BounceBuf::new(pools.buf_size).map_err(|e| {
+                            SessionFailure(format!(
+                                "uring: creating the zero-copy memory file: {e}"
+                            ))
+                        })?))
+                    }
                     None => None,
                 },
                 rounds: rounds.clone(),
                 server: server.clone(),
                 abort: abort.clone(),
+                barrier: barrier.clone(),
+                #[cfg(test)]
+                zero_copy_counts: zero_copy_counts.clone(),
             });
         }
 
         let mut set = WorkerSet::new();
-        let exit = set.exit_flag();
+        let exit = set.stop_signal()?;
         let tracker = set.tracker();
         let (ready_tx, ready_rx) = channel();
         for (id, worker) in worker_list.into_iter().enumerate() {
@@ -2479,7 +3065,7 @@ impl<F: FileSystem + Send + Sync + 'static> UringFuseServing<F> {
             }
         }
 
-        let fallback = match fallback(&mut session, server, exit.clone()) {
+        let fallback = match fallback(&mut session, server, &mut set) {
             Ok(body) => body,
             Err(e) => {
                 set.stop(&mut session, true);
@@ -2519,6 +3105,8 @@ impl<F: FileSystem + Send + Sync + 'static> UringFuseServing<F> {
             pool_bufs: if pools.is_some() { bufs_per_queue } else { 0 },
             #[cfg(test)]
             zero_copy,
+            #[cfg(test)]
+            zero_copy_counts,
             _fs: std::marker::PhantomData,
         })
     }
@@ -2528,8 +3116,9 @@ impl<F: FileSystem + Send + Sync + 'static> UringFuseServing<F> {
     fn fallback_sync(
         session: &mut FuseSession,
         server: Arc<Server<F>>,
-        exit: Arc<AtomicBool>,
+        set: &mut WorkerSet,
     ) -> Result<Box<dyn FnOnce(Sender<()>) + Send>> {
+        let exit = set.exit_flag();
         let ch = session.new_channel()?;
         Ok(Box::new(move |ready| {
             let _ = ready.send(());
@@ -2591,17 +3180,12 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringFuseServing<F> {
     /// queue's buffer pool gets `entries_per_queue` buffers, whatever
     /// non-zero `bufs_per_queue` says. `docs/fuse-uring-performance.md` has
     /// the numbers. A `bufs_per_queue` of 0 still gives every entry a buffer
-    /// of its own. The workers serve without zero-copy.
+    /// of its own.
     pub fn new_async(
         session: FuseSession,
         server: Arc<Server<F>>,
         mut cfg: UringConfig,
     ) -> Result<UringFuseServing<F>> {
-        // The async workers can't move zero-copy data yet.
-        if cfg.zero_copy {
-            warn!("uring: the async workers can't serve zero-copy, serving without it");
-            cfg.zero_copy = false;
-        }
         if cfg.bufs_per_queue > 0 {
             // start() counts 0 entries as 1.
             cfg.bufs_per_queue = cfg.entries_per_queue.max(1);
@@ -2620,8 +3204,9 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringFuseServing<F> {
     fn fallback_async(
         session: &mut FuseSession,
         server: Arc<Server<F>>,
-        exit: Arc<AtomicBool>,
+        set: &mut WorkerSet,
     ) -> Result<Box<dyn FnOnce(Sender<()>) + Send>> {
+        let exit = set.stop_signal()?;
         let file = session.clone_fuse_file()?;
         let buf_size = session.bufsize();
         Ok(Box::new(move |ready| {
@@ -2635,9 +3220,12 @@ impl<F: AsyncFileSystem + Send + Sync + 'static> UringFuseServing<F> {
 
 impl<F: FileSystem + Send + Sync + 'static> Drop for UringFuseServing<F> {
     fn drop(&mut self) {
-        // Tearing down the connection completes all outstanding ring entries
-        // with an error, which unblocks the worker threads; the fallback
-        // thread is woken through its epoll channel.
+        // The unmount ends the connection, which fails the commands of the
+        // armed entries and stops the workers. The stop signal stops them
+        // when a busy mount keeps the connection up, and they end it once
+        // they have served the requests they took. The fallback thread wakes
+        // through its epoll channel, or with the async handlers through its
+        // stop signal or the end of the connection.
         self.workers.stop(&mut self.session, true);
     }
 }
@@ -3424,6 +4012,8 @@ mod tests {
                 path: None,
                 done: AtomicBool::new(false),
             }),
+            barrier: Arc::new(StopBarrier::new(1)),
+            zero_copy_counts: Arc::default(),
         };
         (worker, source)
     }
@@ -3464,9 +4054,8 @@ mod tests {
         worker: &UringWorker<F>,
         entry: &mut UringEntry,
     ) -> Result<()> {
-        let mut ring = FuseRing::builder().build(8).unwrap();
-        let mut completions = Completions::new(1);
-        worker.process(entry, &mut ring, &mut completions)
+        let state = RingState::new(FuseRing::builder().build(8).unwrap(), 1);
+        worker.process(entry, 0, &state)
     }
 
     fn parse_out_header(entry: &UringEntry) -> OutHeader {
@@ -3707,6 +4296,9 @@ mod tests {
         let mut data = w.split_at(OUT_HEADER_SIZE).unwrap();
         assert_eq!(w.available_bytes(), OUT_HEADER_SIZE);
         assert_eq!(data.available_bytes(), 4096);
+        // The data part prefers a file with a descriptor.
+        assert!(data.prefers_fd());
+        assert!(!w.prefers_fd());
 
         let mut file = File::open("/dev/null").unwrap();
         let fd = file.as_raw_fd();
@@ -3724,6 +4316,118 @@ mod tests {
 
         w.write_all(&[0u8; OUT_HEADER_SIZE]).unwrap();
         assert_eq!(w.commit(Some(&data)).unwrap(), OUT_HEADER_SIZE + 1099);
+    }
+
+    /// The errors of the zero-copy operations of `io` on another thread than
+    /// the worker, where they all fail.
+    fn off_worker_errors(io: &ZeroCopyIo<'_>) -> Vec<Option<i32>> {
+        let file = File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        let results = thread::scope(|s| {
+            s.spawn(|| {
+                vec![
+                    io.read_from_file(0, fd, 4096, 0),
+                    io.write_to_file(0, fd, 4096, Some(0)),
+                    #[cfg(feature = "async-io")]
+                    io.async_read_from_file(0, fd, 4096, 0)
+                        .now_or_never()
+                        .unwrap(),
+                ]
+            })
+            .join()
+            .unwrap()
+        });
+        results
+            .into_iter()
+            .map(|res| res.unwrap_err().raw_os_error())
+            .collect()
+    }
+
+    /// Off the worker, a ring with `IORING_SETUP_SINGLE_ISSUER` fails a
+    /// zero-copy operation before it queues it, see `ZeroCopyIo::start()`.
+    #[test]
+    fn test_zero_copy_io_single_issuer_off_worker() {
+        let ring = match FuseRing::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .build(8)
+        {
+            Ok(ring) => ring,
+            Err(e) => {
+                eprintln!("the kernel refuses a ring that defers its task work ({e}), skipping");
+                return;
+            }
+        };
+        let state = RingState::new(ring, 1);
+        let bounce = Mutex::new(BounceBuf::new(4096).unwrap());
+        // This thread built the ring, so it is the worker.
+        let io = ZeroCopyIo {
+            state: &state,
+            worker: current_thread(),
+            idx: 0,
+            slot: 0,
+            bounce: &bounce,
+            counts: &ZeroCopyCounts::default(),
+        };
+        for errno in off_worker_errors(&io) {
+            assert_eq!(errno, Some(libc::EEXIST));
+        }
+        {
+            let mut state = lock(&state);
+            assert!(state.ring.submission().is_empty());
+            assert_eq!(state.completions.ops[0].started, 0);
+        }
+        // The worker still runs operations.
+        assert_eq!(io.run(opcode::Nop::new().build()).unwrap(), 0);
+    }
+
+    /// A failed submit of the worker leaves commits in the submission queue.
+    /// Off the worker, zero-copy operations then fail with EBUSY, because
+    /// their submit would send the commits too. Commits that never reached
+    /// the queue don't count as armed, see `RingState::into_parts()`.
+    #[test]
+    fn test_zero_copy_io_stranded_commits_off_worker() {
+        // A disabled ring fails every submit with EBADFD.
+        let ring = match FuseRing::builder().setup_r_disabled().build(2) {
+            Ok(ring) => ring,
+            Err(e) => {
+                eprintln!("can't create a ring ({e}), skipping");
+                return;
+            }
+        };
+        let state = RingState::new(ring, 4);
+        let bounce = Mutex::new(BounceBuf::new(4096).unwrap());
+        {
+            let mut state = lock(&state);
+            // The kernel completed the commands of all four entries.
+            state.completions.armed = 0;
+            let entry = UringEntry::new(0, Payload::Own(4096));
+            for idx in 0..4 {
+                state.commit(-1, &entry, idx);
+            }
+            let err = state.submit_all().unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EBADFD));
+            // Two commits fill the queue, and two wait for room.
+            assert_eq!(state.ring.submission().len(), 2);
+            assert_eq!(state.commits.len(), 2);
+        }
+        // This thread built the ring, so it is the worker.
+        let io = ZeroCopyIo {
+            state: &state,
+            worker: current_thread(),
+            idx: 0,
+            slot: 0,
+            bounce: &bounce,
+            counts: &ZeroCopyCounts::default(),
+        };
+        for errno in off_worker_errors(&io) {
+            assert_eq!(errno, Some(libc::EBUSY));
+        }
+        assert_eq!(lock(&state).completions.ops[0].started, 0);
+        let (mut ring, completions) = RingState::into_parts(state);
+        // The two in the queue go out with release_entries().
+        assert_eq!(ring.submission().len(), 2);
+        assert_eq!(completions.armed, 2);
     }
 
     #[test]
@@ -3914,12 +4618,12 @@ mod tests {
 
         // With zero-copy, the reads and writes above went through it.
         if serving.zero_copy {
-            assert!(ZERO_COPY_REQUESTS.load(Ordering::Relaxed) > 0);
+            assert!(serving.zero_copy_counts.requests.load(Ordering::Relaxed) > 0);
         }
         // A late O_DIRECT sends the data of zero-copy requests through
         // memory.
         if check_late_direct_io(src.as_path(), mnt.as_path()) && serving.zero_copy {
-            assert!(ZERO_COPY_BOUNCES.load(Ordering::Relaxed) > 0);
+            assert!(serving.zero_copy_counts.bounces.load(Ordering::Relaxed) > 0);
         }
 
         // Tearing the connection down completes the commands of all armed
@@ -3954,6 +4658,58 @@ mod tests {
         // A pool gets a buffer per entry, even when the config asks for 1.
         check_passthrough_mount(UringFuseServing::new_async, 2, 0, false, 0);
         check_passthrough_mount(UringFuseServing::new_async, 2, 1, false, 2);
+        check_passthrough_mount(UringFuseServing::new_async, 2, 1, true, 2);
+    }
+
+    /// Read a file through a zero-copy mount served with `start`. Its reads
+    /// are zero-copy requests, and none copies the data through memory, also
+    /// where `PassthroughFs` reads page-cache hits inline with `RWF_NOWAIT`.
+    fn check_zero_copy_reads(start: StartFn<PassthroughFs<()>>) {
+        if !real_root() {
+            eprintln!("zero-copy needs root, skipping");
+            return;
+        }
+        let src = TempDir::new().unwrap();
+        let data: Vec<u8> = (0..1 << 20).map(|n| (n % 251) as u8).collect();
+        std::fs::write(src.as_path().join("file"), &data).unwrap();
+        let mnt = TempDir::new().unwrap();
+        // With `do_import`, init doesn't negotiate opens away as it does
+        // behind a Vfs, so the kernel sends OPEN.
+        let fs = PassthroughFs::<()>::new(Config {
+            root_dir: src.as_path().to_string_lossy().to_string(),
+            uring_zero_copy: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let server = Arc::new(Server::new(fs));
+        let cfg = UringConfig {
+            workers: 2,
+            entries_per_queue: 2,
+            zero_copy: true,
+            ..Default::default()
+        };
+        let Some(serving) = mount_uring(server, mnt.as_path(), cfg, start) else {
+            return;
+        };
+        if !serving.zero_copy {
+            eprintln!("the kernel serves without zero-copy, skipping");
+            return;
+        }
+        let counts = &serving.zero_copy_counts;
+        assert!(std::fs::read(mnt.as_path().join("file")).unwrap() == data);
+        assert!(counts.requests.load(Ordering::Relaxed) > 0);
+        assert_eq!(counts.bounces.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_uring_serving_zero_copy_reads() {
+        check_zero_copy_reads(UringFuseServing::new);
+    }
+
+    #[cfg(feature = "async-io")]
+    #[test]
+    fn test_uring_async_serving_zero_copy_reads() {
+        check_zero_copy_reads(UringFuseServing::new_async);
     }
 
     /// With more workers than queues, every queue's entries are spread over
@@ -4082,6 +4838,155 @@ mod tests {
         check_handler_panic(UringFuseServing::new_async);
     }
 
+    /// Like `mount_uring()` with 2 workers and 2 entries per queue, but
+    /// return None also where fusectl isn't mounted.
+    fn mount_with_fusectl<F: FileSystem + Send + Sync + 'static>(
+        server: Arc<Server<F>>,
+        mnt: &std::path::Path,
+        start: StartFn<F>,
+    ) -> Option<UringFuseServing<F>> {
+        let cfg = UringConfig {
+            workers: 2,
+            entries_per_queue: 2,
+            bufs_per_queue: 0,
+            zero_copy: false,
+        };
+        let serving = mount_uring(server, mnt, cfg, start)?;
+        if ConnectionAbort::new(serving.session.mountpoint())
+            .path
+            .is_none()
+        {
+            eprintln!("fusectl isn't mounted, skipping");
+            return None;
+        }
+        Some(serving)
+    }
+
+    /// Drop `serving` on another thread, and return how long that took.
+    fn timed_drop<T: Send + 'static>(serving: T) -> std::sync::mpsc::Receiver<Duration> {
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let start = Instant::now();
+            drop(serving);
+            let _ = tx.send(start.elapsed());
+        });
+        rx
+    }
+
+    /// A busy mount keeps the connection up after the unmount. Stopping
+    /// still stops the workers, which end the connection and get their
+    /// entries back instead of waiting for the mount to go idle.
+    fn check_busy_stop(start: StartFn<PassthroughFs<()>>) {
+        let src = TempDir::new().unwrap();
+        let mnt = TempDir::new().unwrap();
+        let server = passthrough_server(src.as_path(), false);
+        let Some(serving) = mount_with_fusectl(server, mnt.as_path(), start) else {
+            return;
+        };
+        let mountpoint = serving.session.mountpoint().to_path_buf();
+        let busy = File::open(mnt.as_path()).unwrap();
+        let stopped = timed_drop(serving).recv_timeout(Duration::from_secs(5));
+        assert!(stopped.expect("the workers didn't stop") < RELEASE_TIMEOUT);
+        // The stop unmounted, and left no dead mount behind.
+        assert_eq!(mount_minor_at(&mountpoint), None);
+        // A LOOKUP in the busy directory fails once the connection ended.
+        // Safe because the path is a valid C string and the fd is open.
+        let name = b"missing\0".as_ptr() as *const libc::c_char;
+        let fd = unsafe { libc::openat(busy.as_raw_fd(), name, libc::O_RDONLY) };
+        assert_eq!(fd, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+    }
+
+    #[test]
+    fn test_uring_serving_busy_stop() {
+        check_busy_stop(UringFuseServing::new);
+    }
+
+    #[cfg(feature = "async-io")]
+    #[test]
+    fn test_uring_async_serving_busy_stop() {
+        check_busy_stop(UringFuseServing::new_async);
+    }
+
+    /// A file system whose LOOKUP reports on `entered` and then waits until
+    /// the test drops the sender of `open`.
+    struct GateFs {
+        entered: Sender<()>,
+        open: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl FileSystem for GateFs {
+        type Inode = u64;
+        type Handle = u64;
+
+        fn lookup(
+            &self,
+            _ctx: &fuse_backend_core::api::filesystem::Context,
+            _parent: u64,
+            _name: &std::ffi::CStr,
+        ) -> io::Result<fuse_backend_core::api::filesystem::Entry> {
+            let _ = self.entered.send(());
+            let _ = lock(&self.open).recv();
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        }
+
+        fn getattr(
+            &self,
+            ctx: &fuse_backend_core::api::filesystem::Context,
+            inode: u64,
+            handle: Option<u64>,
+        ) -> io::Result<(fuse_backend_core::abi::fuse_abi::stat64, Duration)> {
+            PanicFs.getattr(ctx, inode, handle)
+        }
+    }
+
+    // The async defaults call the sync handlers.
+    #[cfg(feature = "async-io")]
+    impl fuse_backend_core::api::filesystem::AsyncFileSystem for GateFs {}
+
+    /// A request in flight when the serving layer stops still gets its
+    /// reply, so the first worker to stop doesn't end the connection.
+    fn check_stop_in_flight(start: StartFn<GateFs>) {
+        let mnt = TempDir::new().unwrap();
+        let (entered, entered_rx) = channel();
+        let (open, open_rx) = channel();
+        let server = Arc::new(Server::new(GateFs {
+            entered,
+            open: Mutex::new(open_rx),
+        }));
+        let Some(serving) = mount_with_fusectl(server, mnt.as_path(), start) else {
+            return;
+        };
+        let path = mnt.as_path().join("gated");
+        let client = thread::spawn(move || std::fs::metadata(path).map(|_| ()));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the LOOKUP didn't arrive");
+        let stopped = timed_drop(serving);
+        // Let the stop reach the workers before the gate opens.
+        thread::sleep(Duration::from_millis(100));
+        drop(open);
+        let reply = client.join().unwrap().unwrap_err();
+        assert_eq!(reply.raw_os_error(), Some(libc::ENOENT));
+        stopped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the workers didn't stop");
+    }
+
+    #[test]
+    fn test_uring_serving_stop_in_flight() {
+        check_stop_in_flight(UringFuseServing::new);
+    }
+
+    #[cfg(feature = "async-io")]
+    #[test]
+    fn test_uring_async_serving_stop_in_flight() {
+        check_stop_in_flight(UringFuseServing::new_async);
+    }
+
     /// Ending the connection, as a failed worker does, stops every worker,
     /// so `wait()` returns instead of serving on with a hanging queue, and
     /// the drop unmounts the dead mount.
@@ -4118,7 +5023,7 @@ mod tests {
         };
         std::fs::read_dir(mnt.as_path()).unwrap().for_each(drop);
 
-        abort.abort();
+        abort.abort().unwrap();
         let (tx, rx) = channel();
         let waiting = serving.clone();
         std::thread::spawn(move || {
@@ -4131,5 +5036,556 @@ mod tests {
         assert!(std::fs::read_dir(mnt.as_path()).is_err());
         drop(serving);
         assert_eq!(mount_minor_at(&mountpoint), None);
+    }
+
+    /// `SendZcFs`, a file system whose `Send` READ and WRITE handlers await
+    /// the asynchronous zero-copy traits, served with
+    /// `UringFuseServing::new_async()`.
+    #[cfg(feature = "async-io")]
+    mod send_zc {
+        use super::*;
+
+        mod fs {
+            //! The file system, without `unsafe`.
+            #![deny(unsafe_code)]
+
+            use std::ffi::CStr;
+            use std::future::Future;
+            use std::io;
+            use std::os::unix::io::AsRawFd;
+            use std::sync::mpsc::Sender;
+            use std::sync::Arc;
+            use std::task::{Context as TaskContext, Poll, Wake};
+            use std::thread;
+            use std::time::Duration;
+
+            use async_trait::async_trait;
+            use fuse_backend_core::abi::fuse_abi::{stat64, Attr, ROOT_ID};
+            use fuse_backend_core::api::filesystem::{
+                AsyncFileSystem, AsyncZeroCopyReader, AsyncZeroCopyWriter, Context, Entry,
+                FileSystem, OpenOptions,
+            };
+            use fuse_backend_core::async_file::File as AsyncFile;
+            use fuse_backend_core::file_traits::AsyncFileReadWriteVolatile;
+            use futures_util::future::poll_immediate;
+            use tokio::sync::Notify;
+
+            /// The size of the files that read the pipe.
+            pub(super) const PIPE_SIZE: usize = 4096;
+
+            /// The files in the root, from inode 2 on. Reads of `data` serve
+            /// the data file. Those of `scoped` too, awaiting the copy on a
+            /// scoped thread, and those of `scoped-call` also make the call
+            /// there. Those of `scoped-kicked` await the copy on a scoped
+            /// thread once a lookup of `kick` wakes them. Reads of `slow`,
+            /// `slow-2` and `slow-3` read the pipe. Those of `moved` too,
+            /// starting on the worker and finishing on a scoped thread. Reads
+            /// of `dropped`, `dropped-moved` and `dropped-done` drop copies
+            /// at each stage, see `drop_copies()`, and then serve the data
+            /// file. Writes to `out` go to the out file.
+            const FILES: &[&str] = &[
+                "data",
+                "scoped",
+                "scoped-call",
+                "scoped-kicked",
+                "slow",
+                "slow-2",
+                "slow-3",
+                "moved",
+                "dropped",
+                "dropped-moved",
+                "dropped-done",
+                "out",
+            ];
+
+            pub(super) fn inode(name: &str) -> Option<u64> {
+                FILES.iter().position(|f| *f == name).map(|i| i as u64 + 2)
+            }
+
+            pub(super) struct SendZcFs {
+                pub(super) data: Arc<std::fs::File>,
+                pub(super) out: Arc<std::fs::File>,
+                pub(super) pipe: Arc<std::fs::File>,
+                /// Gets the inode of a read once it waits for the pipe.
+                pub(super) waiting: Sender<u64>,
+                /// Notified by a lookup of `kick`.
+                pub(super) kick: Notify,
+            }
+
+            /// Run `fut` to completion on a scoped thread.
+            fn block_on_scoped<F: Future + Send>(fut: F) -> F::Output
+            where
+                F::Output: Send,
+            {
+                struct Unpark(thread::Thread);
+                impl Wake for Unpark {
+                    fn wake(self: Arc<Self>) {
+                        self.0.unpark();
+                    }
+                }
+                thread::scope(|s| {
+                    s.spawn(move || {
+                        let waker = Arc::new(Unpark(thread::current())).into();
+                        let mut cx = TaskContext::from_waker(&waker);
+                        let mut fut = std::pin::pin!(fut);
+                        loop {
+                            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                                return out;
+                            }
+                            thread::park();
+                        }
+                    })
+                    .join()
+                    .unwrap()
+                })
+            }
+
+            // The zero-copy traits take files that aren't `Send`.
+            #[allow(clippy::arc_with_non_send_sync)]
+            fn async_file(f: &Arc<std::fs::File>) -> Arc<dyn AsyncFileReadWriteVolatile> {
+                Arc::new(AsyncFile::borrow_fd(f.as_raw_fd(), f.clone()))
+            }
+
+            impl SendZcFs {
+                fn name(inode: u64) -> &'static str {
+                    FILES[inode as usize - 2]
+                }
+
+                /// Drop copies of the pipe before their first poll, here and
+                /// on a scoped thread. With zero-copy, also drop one whose
+                /// read waits for the pipe, here (`dropped`) or on a scoped
+                /// thread (`dropped-moved`), or after the pipe filled
+                /// (`dropped-done`), and report on `waiting` before and after
+                /// the drop.
+                async fn drop_copies(&self, inode: u64, w: &mut (dyn AsyncZeroCopyWriter + Send)) {
+                    drop(w.async_write_from(async_file(&self.pipe), PIPE_SIZE, 0));
+                    let copy = w.async_write_from(async_file(&self.pipe), PIPE_SIZE, 0);
+                    thread::scope(|s| {
+                        s.spawn(move || drop(copy));
+                    });
+                    if !w.prefers_fd() {
+                        return;
+                    }
+                    let mut copy = w.async_write_from(async_file(&self.pipe), PIPE_SIZE, 0);
+                    assert!(poll_immediate(&mut copy).await.is_none());
+                    self.waiting.send(inode).unwrap();
+                    match Self::name(inode) {
+                        "dropped-moved" => thread::scope(|s| {
+                            s.spawn(move || drop(copy));
+                        }),
+                        "dropped-done" => {
+                            // The test fills the pipe meanwhile.
+                            thread::sleep(Duration::from_millis(200));
+                            drop(copy);
+                        }
+                        _ => drop(copy),
+                    }
+                    self.waiting.send(inode).unwrap();
+                }
+
+                fn attr(&self, inode: u64) -> io::Result<stat64> {
+                    let (mode, size) = match inode {
+                        ROOT_ID => (libc::S_IFDIR | 0o755, 0),
+                        _ => {
+                            let size = match Self::name(inode) {
+                                "out" => self.out.metadata()?.len(),
+                                "data" | "scoped" | "scoped-call" => self.data.metadata()?.len(),
+                                _ => PIPE_SIZE as u64,
+                            };
+                            (libc::S_IFREG | 0o644, size)
+                        }
+                    };
+                    Ok(stat64::from(Attr {
+                        ino: inode,
+                        size,
+                        mode,
+                        nlink: 1,
+                        blksize: 4096,
+                        ..Default::default()
+                    }))
+                }
+            }
+
+            impl FileSystem for SendZcFs {
+                type Inode = u64;
+                type Handle = u64;
+
+                fn lookup(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<Entry> {
+                    // Fails with ENOENT, so the client sends nothing more.
+                    if parent == ROOT_ID && name.to_bytes() == b"kick" {
+                        self.kick.notify_one();
+                    }
+                    let inode = name
+                        .to_str()
+                        .ok()
+                        .and_then(inode)
+                        .filter(|_| parent == ROOT_ID)
+                        .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+                    Ok(Entry {
+                        inode,
+                        generation: 0,
+                        attr: self.attr(inode)?,
+                        attr_flags: 0,
+                        attr_timeout: Duration::ZERO,
+                        entry_timeout: Duration::ZERO,
+                    })
+                }
+
+                fn getattr(
+                    &self,
+                    _ctx: &Context,
+                    inode: u64,
+                    _handle: Option<u64>,
+                ) -> io::Result<(stat64, Duration)> {
+                    Ok((self.attr(inode)?, Duration::ZERO))
+                }
+
+                fn open(
+                    &self,
+                    _ctx: &Context,
+                    inode: u64,
+                    _flags: u32,
+                    _fuse_flags: u32,
+                ) -> io::Result<(Option<u64>, OpenOptions, Option<u32>)> {
+                    Ok((Some(inode), OpenOptions::IO_URING_ZERO_COPY, None))
+                }
+            }
+
+            #[async_trait]
+            impl AsyncFileSystem for SendZcFs {
+                async fn async_read(
+                    &self,
+                    _ctx: &Context,
+                    inode: u64,
+                    _handle: u64,
+                    w: &mut (dyn AsyncZeroCopyWriter + Send),
+                    size: u32,
+                    offset: u64,
+                    _lock_owner: Option<u64>,
+                    _flags: u32,
+                ) -> io::Result<usize> {
+                    let size = size as usize;
+                    match Self::name(inode) {
+                        "data" => {
+                            w.async_write_from(async_file(&self.data), size, offset)
+                                .await
+                        }
+                        "scoped" => block_on_scoped(w.async_write_from(
+                            async_file(&self.data),
+                            size,
+                            offset,
+                        )),
+                        "scoped-call" => block_on_scoped(async {
+                            w.async_write_from(async_file(&self.data), size, offset)
+                                .await
+                        }),
+                        "scoped-kicked" => {
+                            self.waiting.send(inode).unwrap();
+                            self.kick.notified().await;
+                            let size = size.min(PIPE_SIZE);
+                            block_on_scoped(w.async_write_from(
+                                async_file(&self.data),
+                                size,
+                                offset,
+                            ))
+                        }
+                        "slow" | "slow-2" | "slow-3" => {
+                            self.waiting.send(inode).unwrap();
+                            w.async_write_from(async_file(&self.pipe), size, 0).await
+                        }
+                        "moved" => {
+                            let mut copy = w.async_write_from(async_file(&self.pipe), size, 0);
+                            assert!(poll_immediate(&mut copy).await.is_none());
+                            self.waiting.send(inode).unwrap();
+                            block_on_scoped(copy)
+                        }
+                        "dropped" | "dropped-moved" | "dropped-done" => {
+                            self.drop_copies(inode, w).await;
+                            let size = size.min(PIPE_SIZE);
+                            w.async_write_from(async_file(&self.data), size, offset)
+                                .await
+                        }
+                        _ => Err(io::Error::from_raw_os_error(libc::EBADF)),
+                    }
+                }
+
+                async fn async_write(
+                    &self,
+                    _ctx: &Context,
+                    inode: u64,
+                    _handle: u64,
+                    r: &mut (dyn AsyncZeroCopyReader + Send),
+                    size: u32,
+                    offset: u64,
+                    _lock_owner: Option<u64>,
+                    _delayed_write: bool,
+                    _flags: u32,
+                    _fuse_flags: u32,
+                ) -> io::Result<usize> {
+                    if Self::name(inode) != "out" {
+                        return Err(io::Error::from_raw_os_error(libc::EBADF));
+                    }
+                    r.async_read_to(async_file(&self.out), size as usize, offset)
+                        .await
+                }
+            }
+        }
+
+        use fs::{SendZcFs, PIPE_SIZE};
+
+        /// How long the tests wait for a request.
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        /// `SendZcFs` mounted with one worker, and the write end of its pipe.
+        struct SendZcMount {
+            /// Dropped first, which ends the reads that wait for the pipe.
+            pipe: File,
+            serving: UringFuseServing<SendZcFs>,
+            waiting: std::sync::mpsc::Receiver<u64>,
+            data: Vec<u8>,
+            src: TempDir,
+            mnt: TempDir,
+        }
+
+        impl SendZcMount {
+            /// Mount `SendZcFs`, or return None if the kernel can't serve it
+            /// with zero-copy as `zero_copy` asks.
+            fn new(zero_copy: bool) -> Option<SendZcMount> {
+                let src = TempDir::new().unwrap();
+                let data: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+                std::fs::write(src.as_path().join("data"), &data).unwrap();
+                let open = |name: &str| {
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(src.as_path().join(name))
+                        .unwrap();
+                    Arc::new(f)
+                };
+                let (pipe_rx, pipe) = nix::unistd::pipe().unwrap();
+                let (waiting_tx, waiting) = channel();
+                let fs = SendZcFs {
+                    data: open("data"),
+                    out: open("out"),
+                    pipe: Arc::new(File::from(pipe_rx)),
+                    waiting: waiting_tx,
+                    kick: Default::default(),
+                };
+                let mnt = TempDir::new().unwrap();
+                // One worker serves all queues, so concurrent requests share it.
+                let cfg = UringConfig {
+                    workers: 1,
+                    entries_per_queue: 4,
+                    zero_copy,
+                    ..Default::default()
+                };
+                let serving = mount_uring(
+                    Arc::new(Server::new(fs)),
+                    mnt.as_path(),
+                    cfg,
+                    UringFuseServing::new_async,
+                )?;
+                if serving.zero_copy != zero_copy {
+                    eprintln!("the kernel doesn't serve with zero-copy {zero_copy}, skipping");
+                    return None;
+                }
+                Some(SendZcMount {
+                    pipe: File::from(pipe),
+                    serving,
+                    waiting,
+                    data,
+                    src,
+                    mnt,
+                })
+            }
+
+            fn path(&self, name: &str) -> std::path::PathBuf {
+                self.mnt.as_path().join(name)
+            }
+
+            /// Read `name` from the mount on another thread.
+            fn read(&self, name: &str) -> std::sync::mpsc::Receiver<io::Result<Vec<u8>>> {
+                let (tx, rx) = channel();
+                let path = self.path(name);
+                thread::spawn(move || tx.send(std::fs::read(path)));
+                rx
+            }
+
+            /// Look `name` up in the mount on another thread.
+            fn look_up(&self, name: &str) -> io::Result<()> {
+                let (tx, rx) = channel();
+                let path = self.path(name);
+                thread::spawn(move || tx.send(std::fs::metadata(path).map(|_| ())));
+                rx.recv_timeout(TIMEOUT).unwrap()
+            }
+
+            /// Wait until a read of `name` waits for the pipe.
+            fn wait_for_pipe(&self, name: &str) {
+                let inode = self.waiting.recv_timeout(TIMEOUT).unwrap();
+                assert_eq!(Some(inode), fs::inode(name));
+            }
+        }
+
+        /// Read and write through `SendZcFs`, whose handlers await the
+        /// zero-copy traits on the worker and on scoped threads. With
+        /// zero-copy, every request is a zero-copy one, and none copies the
+        /// data through memory.
+        fn check_send_zero_copy(zero_copy: bool) {
+            if zero_copy && !real_root() {
+                eprintln!("zero-copy needs root, skipping");
+                return;
+            }
+            let Some(mut mount) = SendZcMount::new(zero_copy) else {
+                return;
+            };
+            for name in ["data", "scoped", "scoped-call"] {
+                let read = mount.read(name).recv_timeout(TIMEOUT).unwrap();
+                assert!(read.unwrap() == mount.data, "{}", name);
+            }
+            let written: Vec<u8> = (0..256u32 << 10).map(|n| (n % 241) as u8).collect();
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .open(mount.path("out"))
+                .unwrap();
+            out.write_all(&written).unwrap();
+            drop(out);
+            assert!(std::fs::read(mount.src.as_path().join("out")).unwrap() == written);
+
+            if zero_copy {
+                // A zero-copy read that a scoped thread finishes after it
+                // started on the worker.
+                let moved = mount.read("moved");
+                mount.wait_for_pipe("moved");
+                mount.pipe.write_all(&[7; PIPE_SIZE]).unwrap();
+                let read = moved.recv_timeout(TIMEOUT).unwrap();
+                assert_eq!(read.unwrap(), [7; PIPE_SIZE]);
+
+                let counts = &mount.serving.zero_copy_counts;
+                assert!(counts.requests.load(Ordering::Relaxed) > 0);
+                assert_eq!(counts.bounces.load(Ordering::Relaxed), 0);
+            }
+        }
+
+        #[test]
+        fn test_uring_async_serving_send_zero_copy() {
+            check_send_zero_copy(true);
+        }
+
+        #[test]
+        fn test_uring_async_serving_send_buffered() {
+            check_send_zero_copy(false);
+        }
+
+        /// A zero-copy READ_FIXED that waits, here for a pipe, doesn't hold
+        /// up the other requests of its worker.
+        #[test]
+        fn test_uring_async_serving_zero_copy_wait() {
+            if !real_root() {
+                eprintln!("zero-copy needs root, skipping");
+                return;
+            }
+            let Some(mut mount) = SendZcMount::new(true) else {
+                return;
+            };
+            let slow = mount.read("slow");
+            mount.wait_for_pipe("slow");
+            let read = mount.read("data").recv_timeout(TIMEOUT).unwrap();
+            assert!(read.unwrap() == mount.data);
+            assert!(slow.try_recv().is_err());
+            mount.pipe.write_all(&[9; PIPE_SIZE]).unwrap();
+            let read = slow.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(read.unwrap(), [9; PIPE_SIZE]);
+        }
+
+        /// Dropping a copy before its first poll starts nothing, on the
+        /// worker or on a scoped thread. With zero-copy, dropping one whose
+        /// READ_FIXED waits, here for a pipe, waits for the read, so the
+        /// kernel doesn't write to the client pages once the request is
+        /// done. The read that runs after the drops gets the reply.
+        #[test]
+        fn test_uring_async_serving_drop_copy() {
+            for zero_copy in [false, true] {
+                if zero_copy && !real_root() {
+                    eprintln!("zero-copy needs root, skipping");
+                    continue;
+                }
+                let Some(mut mount) = SendZcMount::new(zero_copy) else {
+                    continue;
+                };
+                for name in ["dropped", "dropped-moved", "dropped-done"] {
+                    let read = mount.read(name);
+                    if zero_copy {
+                        mount.wait_for_pipe(name);
+                        if name != "dropped-done" {
+                            let dropped = mount.waiting.recv_timeout(Duration::from_millis(200));
+                            assert!(dropped.is_err(), "{} didn't wait for the pipe", name);
+                        }
+                        mount.pipe.write_all(&[5; PIPE_SIZE]).unwrap();
+                        mount.wait_for_pipe(name);
+                    }
+                    let read = read.recv_timeout(TIMEOUT).unwrap();
+                    assert!(read.unwrap() == mount.data[..PIPE_SIZE], "{}", name);
+                }
+            }
+        }
+
+        /// A copy on a scoped thread submits only its own operation, not the
+        /// commits that the worker queued, see `RingState::commits`.
+        ///
+        /// A lookup of `kick` wakes a read that waits for it and completes in
+        /// the same poll, so the worker queues its commit before the read
+        /// copies on a scoped thread. Then every entry of the CPU's queue
+        /// serves a request.
+        #[test]
+        fn test_uring_async_serving_scoped_copy_commit() {
+            if !real_root() {
+                eprintln!("zero-copy needs root, skipping");
+                return;
+            }
+            let Some(mut mount) = SendZcMount::new(true) else {
+                return;
+            };
+            // Threads inherit their CPU affinity, so from here on the requests
+            // of this thread and its children go to one CPU's queue. The
+            // worker's threads started earlier and aren't pinned.
+            // Safe because the set outlives the call.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                let cpu = libc::sched_getcpu();
+                assert!(cpu >= 0, "{}", io::Error::last_os_error());
+                libc::CPU_SET(cpu as usize, &mut set);
+                assert_eq!(
+                    libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set),
+                    0
+                );
+            }
+            let kicked = mount.read("scoped-kicked");
+            mount.wait_for_pipe("scoped-kicked");
+            let err = mount.look_up("kick").unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+            let read = kicked.recv_timeout(TIMEOUT).unwrap();
+            assert!(read.unwrap() == mount.data[..PIPE_SIZE]);
+
+            // Reads of the pipe hold all entries but one, which serves a
+            // lookup. Each reads its own file, or the page cache would hold
+            // the second read back until the first is done.
+            let look_up = |held: usize| {
+                let res = mount.look_up("data");
+                assert!(res.is_ok(), "lookup with {} entries held: {:?}", held, res);
+            };
+            let mut slow = Vec::new();
+            for name in ["slow", "slow-2", "slow-3"] {
+                look_up(slow.len());
+                slow.push(mount.read(name));
+                mount.wait_for_pipe(name);
+            }
+            look_up(slow.len());
+            mount.pipe.write_all(&[3; 3 * PIPE_SIZE]).unwrap();
+            for read in slow {
+                assert_eq!(read.recv_timeout(TIMEOUT).unwrap().unwrap(), [3; PIPE_SIZE]);
+            }
+        }
     }
 }
