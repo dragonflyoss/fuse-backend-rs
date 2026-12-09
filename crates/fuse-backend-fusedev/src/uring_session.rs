@@ -314,6 +314,7 @@ fn op_args(opcode: u32) -> Option<(usize, bool)> {
         Opcode::Rename2 => (16, false),                      // Rename2In
         Opcode::Lseek => (24, true),                         // LseekIn
         Opcode::CopyFileRange => (56, true),                 // CopyFileRangeIn
+        Opcode::Syncfs => (8, false),                        // SyncfsIn
         Opcode::Statx => (24, true),                         // StatxIn
         // SETUPMAPPING/REMOVEMAPPING only exist on the virtiofs DAX window
         // path, never on /dev/fuse. Opcode::from() maps the numbers without
@@ -2663,7 +2664,7 @@ mod tests {
         AccessIn, AttrOut, BatchForgetIn, BmapIn, CopyFileRangeIn, CreateIn, EntryOut, FallocateIn,
         FlushIn, ForgetIn, FsyncIn, GetattrIn, GetxattrIn, InHeader, InitIn, InterruptIn, IoctlIn,
         LinkIn, LkIn, LseekIn, MkdirIn, MknodIn, Opcode, OpenIn, OutHeader, PollIn, ReadIn,
-        ReleaseIn, Rename2In, RenameIn, SetattrIn, SetxattrIn, StatxIn, WriteIn, ROOT_ID,
+        ReleaseIn, Rename2In, RenameIn, SetattrIn, SetxattrIn, StatxIn, SyncfsIn, WriteIn, ROOT_ID,
     };
     use fuse_backend_core::api::filesystem::FsOptions;
     use fuse_backend_passthrough::{Config, PassthroughFs};
@@ -2860,6 +2861,7 @@ mod tests {
                 Opcode::CopyFileRange as u32,
                 std::mem::size_of::<CopyFileRangeIn>(),
             ),
+            (Opcode::Syncfs as u32, std::mem::size_of::<SyncfsIn>()),
             (Opcode::Statx as u32, std::mem::size_of::<StatxIn>()),
         ];
         for &(op, len) in expected {
@@ -2895,6 +2897,7 @@ mod tests {
             Opcode::BatchForget,
             Opcode::Fallocate,
             Opcode::Rename2,
+            Opcode::Syncfs,
         ];
         for &(op, _) in expected {
             let has_out_args = !no_out_args.iter().any(|&o| o as u32 == op);
