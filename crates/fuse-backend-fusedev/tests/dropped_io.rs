@@ -25,6 +25,7 @@ mod dropped_io {
     use fuse_backend_core::api::server::Server;
     use fuse_backend_core::async_file::File;
     use fuse_backend_core::async_runtime;
+    use fuse_backend_core::file_buf::FileVolatileBuf;
     use fuse_backend_core::file_traits::AsyncFileReadWriteVolatile;
     use fuse_backend_fusedev::{FuseDevTask, FuseDevWriter};
     use fuse_backend_passthrough::{Config, PassthroughFs};
@@ -102,6 +103,11 @@ mod dropped_io {
         assert!(status.success(), "child {}", status);
     }
 
+    /// Checks that a child process aborted.
+    fn aborted(status: ExitStatus) {
+        assert_eq!(status.signal(), Some(libc::SIGABRT), "child {status}");
+    }
+
     /// An open makes the runtime submit what's queued, and returns once it completes.
     async fn settle() {
         File::async_open("/dev/null", false, false).await.unwrap();
@@ -111,8 +117,6 @@ mod dropped_io {
     /// the reused buffer later, so the drop aborts the process.
     #[test]
     fn copy() {
-        let aborted =
-            |status: ExitStatus| assert_eq!(status.signal(), Some(libc::SIGABRT), "child {status}");
         if !in_child("copy", aborted) {
             return;
         }
@@ -141,6 +145,65 @@ mod dropped_io {
             buf.iter().all(|&b| b == 0xaa),
             "the kernel wrote into the buffer after the drop"
         );
+    }
+
+    /// A read on a borrowed descriptor holds the descriptor's guard while it waits in the
+    /// kernel. Dropping it aborts the process, like dropping the copy above.
+    #[test]
+    fn borrowed_fd_read() {
+        if !in_child("borrowed_fd_read", aborted) {
+            return;
+        }
+        let (rx, _tx) = nix::unistd::pipe().unwrap();
+        let guard = Arc::new(());
+        let file = File::borrow_fd(rx.as_raw_fd(), guard.clone());
+        let mut mem = [0u8; 4];
+        async_runtime::block_on(async {
+            let mut read =
+                Box::pin(file.async_read_at(unsafe { FileVolatileBuf::new(&mut mem) }, 0));
+            // The pipe is empty, so the read waits in the kernel.
+            assert!(read.as_mut().now_or_never().is_none());
+            settle().await;
+            // The test, the file and the read hold the guard. Panicking with the read in
+            // flight would abort, like the drop, so forget it first.
+            let holders = Arc::strong_count(&guard);
+            if holders != 3 {
+                std::mem::forget(read);
+                panic!("{} holders of the guard instead of 3", holders);
+            }
+            drop(read);
+        });
+    }
+
+    /// A read into an owned buffer on a borrowed descriptor may be dropped while it waits in
+    /// the kernel, and holds the descriptor's guard until the kernel completes it.
+    #[test]
+    fn borrowed_fd_owned_read() {
+        if !in_child("borrowed_fd_owned_read", exited) {
+            return;
+        }
+        let (rx, tx) = nix::unistd::pipe().unwrap();
+        let mut tx = std::fs::File::from(tx);
+        let guard = Arc::new(());
+        let file = File::borrow_fd(rx.as_raw_fd(), guard.clone());
+        async_runtime::block_on(async {
+            let mut read = Box::pin(file.async_read_owned_at(vec![0u8; 4], 0));
+            // The pipe is empty, so the read waits in the kernel.
+            assert!(read.as_mut().now_or_never().is_none());
+            settle().await;
+            drop(read);
+            // The test, the file and the dropped read hold the guard.
+            assert_eq!(Arc::strong_count(&guard), 3);
+            tx.write_all(b"test").unwrap();
+            // The runtime drops the guard once it reaps the read's completion.
+            for _ in 0..100 {
+                if Arc::strong_count(&guard) == 2 {
+                    break;
+                }
+                settle().await;
+            }
+            assert_eq!(Arc::strong_count(&guard), 2);
+        });
     }
 
     /// A `FuseDevTask` that waits for a request and is dropped through `select!`, like
