@@ -135,13 +135,24 @@ impl FuseSession {
     /// does. The data then goes from the file's page cache into the FUSE
     /// request without a copy through user space. It's off by default.
     ///
-    /// Channels created afterwards get two pipes each for this. A channel
-    /// copies the replies that don't fit in its pipes, and stops splicing if
-    /// the kernel refuses to. The pipes' slots count against the user's
-    /// `/proc/sys/fs/pipe-user-pages-soft`. An unprivileged daemon with many
-    /// workers serving large READs can reach that limit, and from then on
-    /// every new pipe of that user gets two slots. `AsyncFuseServing` and the
-    /// io_uring queues of `UringFuseServing` don't splice.
+    /// Channels created afterwards get two pipes each for this on their first
+    /// splice. `AsyncFuseServing` splices too, with two pipes for each request
+    /// buffer, see `FuseDevTask::set_splice_write()`. The io_uring queues of
+    /// `UringFuseServing` don't. A channel copies the replies that don't fit
+    /// in its pipes, and stops splicing if the kernel refuses to.
+    ///
+    /// A pipe grows to fit the largest READ it carried and keeps that size.
+    /// Its slots count against the user's `/proc/sys/fs/pipe-user-pages-soft`,
+    /// 16384 by default. For the READs of up to 128 KiB that the kernel sends
+    /// by default, a pair takes up to 128 slots of 4 KiB. With
+    /// `FsOptions::MAX_PAGES`, READs of 1 MiB grow both pipes to
+    /// `pipe-max-size`, 256 slots by default, unless the daemon has
+    /// `CAP_SYS_RESOURCE`. Those READs still copy, because their header
+    /// doesn't fit. A sync channel has one pair, and an async worker one per
+    /// request buffer, up to `max_inflight`, 16 by default. So 8 async
+    /// workers with 16 READs in flight each can reach the limit, or 2 with
+    /// READs of 1 MiB. From then on the user's pipes stop growing, and every
+    /// new pipe of that user gets two slots.
     pub fn set_splice_write(&mut self, splice: bool) {
         self.splice_write = splice;
     }
@@ -363,13 +374,14 @@ impl FuseSession {
         ))
     }
 
+    /// Whether `set_splice_write()` turned splicing on.
+    #[cfg(feature = "async-io")]
+    pub(crate) fn splice_write(&self) -> bool {
+        self.splice_write
+    }
+
     fn splice_pipes(&self) -> Option<SplicePipes> {
-        if !self.splice_write {
-            return None;
-        }
-        SplicePipes::new()
-            .inspect_err(|e| warn!("fuse: can't create splice pipes, copying READ replies: {e}"))
-            .ok()
+        self.splice_write.then(SplicePipes::new)
     }
 
     /// Wake channel loop and exit
@@ -1299,6 +1311,7 @@ mod asyncio {
     use fuse_backend_core::async_runtime;
     use fuse_backend_core::buffer::Reader;
 
+    use crate::splice::SplicePipes;
     use crate::{FuseBuf, FuseDevReaderExt, FuseDevWriter};
 
     /// Default limit on the number of concurrently processed requests.
@@ -1320,44 +1333,59 @@ mod asyncio {
     /// fill up. A buffer leaked with its request doesn't count against the
     /// limit, see `release_done()`, so the limit doesn't bound leaks.
     struct BufferPool {
-        free: RefCell<Vec<Vec<u8>>>,
+        free: RefCell<Vec<RequestBuf>>,
         created: Cell<usize>,
         buf_size: usize,
         max_inflight: usize,
+        /// Set if the requests splice their READ replies. Their pipes are
+        /// siblings of these, so that they stop splicing together.
+        splice: Option<SplicePipes>,
+    }
+
+    /// The buffer of an in-flight request, and the pipes its READ reply
+    /// splices through. A request can wait between the splice of its data and
+    /// the reply, so every request needs pipes of its own.
+    struct RequestBuf {
+        buf: Vec<u8>,
+        splice: Option<SplicePipes>,
     }
 
     impl BufferPool {
-        fn new(buf_size: usize, max_inflight: usize) -> Self {
+        fn new(buf_size: usize, max_inflight: usize, splice: bool) -> Self {
             BufferPool {
                 free: RefCell::new(Vec::new()),
                 created: Cell::new(0),
                 buf_size,
                 max_inflight: max_inflight.max(1),
+                splice: splice.then(SplicePipes::new),
             }
         }
 
         /// Get a buffer from the pool, allocating a new one lazily if the
         /// pool is empty but the limit hasn't been reached yet, or return
         /// `None` if all buffers are in use.
-        fn try_acquire(&self) -> Option<Vec<u8>> {
+        fn try_acquire(&self) -> Option<RequestBuf> {
             if let Some(buf) = self.free.borrow_mut().pop() {
                 return Some(buf);
             }
             if self.created.get() < self.max_inflight {
                 self.created.set(self.created.get() + 1);
-                return Some(vec![0x0u8; self.buf_size]);
+                return Some(RequestBuf {
+                    buf: vec![0x0u8; self.buf_size],
+                    splice: self.splice.as_ref().map(SplicePipes::sibling),
+                });
             }
             None
         }
 
         /// Return a buffer to the pool for reuse.
-        fn release(&self, buf: Vec<u8>) {
+        fn release(&self, buf: RequestBuf) {
             self.free.borrow_mut().push(buf);
         }
 
         /// Return the buffer of a completed request, or, if the request
         /// leaked it, let the pool allocate another one in its place.
-        fn release_done(&self, buf: Option<Vec<u8>>) {
+        fn release_done(&self, buf: Option<RequestBuf>) {
             match buf {
                 Some(buf) => self.release(buf),
                 None => self.created.set(self.created.get() - 1),
@@ -1393,6 +1421,7 @@ mod asyncio {
         buf_size: usize,
         max_inflight: usize,
         leaked: Arc<AtomicUsize>,
+        splice_write: bool,
     }
 
     impl<F: AsyncFileSystem + Sync> FuseDevTask<F> {
@@ -1468,6 +1497,7 @@ mod asyncio {
                 buf_size,
                 max_inflight: max_inflight.max(1),
                 leaked: Arc::default(),
+                splice_write: false,
             }
         }
 
@@ -1476,6 +1506,21 @@ mod asyncio {
         /// flight when the request was dropped or completed. See `async_file::TrackedRequest`.
         pub fn leaked_requests(&self) -> usize {
             self.leaked.load(Ordering::Relaxed)
+        }
+
+        /// Send READ replies with `splice(2)`, as `FuseSession::set_splice_write()` does for
+        /// the channels of a session. `AsyncFuseServing` calls this with the setting of its
+        /// session. It's off by default.
+        ///
+        /// A READ reply splices when the file system hands the transport a file with a
+        /// descriptor through `ZeroCopyWriter::write_from()`, or through
+        /// `AsyncZeroCopyWriter::async_write_from()` on a runtime whose file IO blocks the
+        /// thread, see `FuseDevWriter::async_write_from_at()`. The splice runs on the runtime
+        /// thread. Each request buffer gets two pipes on its first splice and keeps them until
+        /// `poll_handler()` returns, so a task holds up to `max_inflight` pairs. See
+        /// `FuseSession::set_splice_write()` for what they count against.
+        pub fn set_splice_write(&mut self, splice: bool) {
+            self.splice_write = splice;
         }
 
         /// Handler to process fuse requests in asynchronous mode.
@@ -1576,7 +1621,7 @@ mod asyncio {
                 }
                 _ => None,
             };
-            let pool = BufferPool::new(self.buf_size, self.max_inflight);
+            let pool = BufferPool::new(self.buf_size, self.max_inflight, self.splice_write);
             let mut inflight = FuturesUnordered::new();
             // See `PARK_AFTER_READS`.
             let mut reads_without_wait = 0;
@@ -1606,7 +1651,7 @@ mod asyncio {
                 let read_result = {
                     let park = reads_without_wait >= PARK_AFTER_READS;
                     let inner =
-                        read_request(&self.file, ready.as_ref(), &self.state, &mut buf, park);
+                        read_request(&self.file, ready.as_ref(), &self.state, &mut buf.buf, park);
                     tokio::pin!(inner);
                     // Whether the read returned to the runtime before it completed.
                     let mut waited = false;
@@ -1853,9 +1898,10 @@ mod asyncio {
     async fn handle_request<F: AsyncFileSystem + Sync>(
         server: Arc<Server<F>>,
         fd: RawFd,
-        mut buf: Vec<u8>,
+        mut req: RequestBuf,
         len: usize,
-    ) -> Vec<u8> {
+    ) -> RequestBuf {
+        let buf = &mut req.buf;
         // ###############################################
         // Note: it's a heavy hack to reuse the same underlying data
         // buffer for both Reader and Writer, in order to reduce memory
@@ -1866,7 +1912,9 @@ mod asyncio {
         // Reader::from_fuse_buffer() and FuseDevWriter::new() should always
         // return success.
         let reader = Reader::<()>::from_fuse_buffer(FuseBuf::new(&mut buf[0..len])).unwrap();
-        let writer = FuseDevWriter::<()>::new(fd, buf_slice).unwrap();
+        let writer = FuseDevWriter::<()>::new(fd, buf_slice)
+            .unwrap()
+            .with_splice(req.splice.as_ref());
         let result = unsafe {
             server
                 .async_handle_message(reader, writer, None, None)
@@ -1878,7 +1926,7 @@ mod asyncio {
             error!("failed to handle fuse request, {}", e);
         }
 
-        buf
+        req
     }
 
     #[cfg(test)]
@@ -1903,13 +1951,13 @@ mod asyncio {
 
         #[test]
         fn test_buffer_pool_limit() {
-            let pool = BufferPool::new(64, 2);
+            let pool = BufferPool::new(64, 2, false);
 
             // Buffers are allocated lazily up to the limit...
             let buf1 = pool.try_acquire().unwrap();
             let buf2 = pool.try_acquire().unwrap();
-            assert_eq!(buf1.len(), 64);
-            assert_eq!(buf2.len(), 64);
+            assert_eq!(buf1.buf.len(), 64);
+            assert_eq!(buf2.buf.len(), 64);
             // ...and no buffer is handed out once the limit is reached.
             assert!(pool.try_acquire().is_none());
 
@@ -1923,7 +1971,7 @@ mod asyncio {
 
         #[test]
         fn test_buffer_pool_leaked_buffer() {
-            let pool = BufferPool::new(64, 1);
+            let pool = BufferPool::new(64, 1, false);
             let buf = pool.try_acquire().unwrap();
             assert!(pool.try_acquire().is_none());
 
@@ -1940,9 +1988,27 @@ mod asyncio {
         }
 
         #[test]
+        fn test_buffer_pool_splice_pipes() {
+            assert!(BufferPool::new(64, 1, false)
+                .try_acquire()
+                .unwrap()
+                .splice
+                .is_none());
+
+            // Each buffer gets pipes of its own, and they stop splicing together.
+            let pool = BufferPool::new(64, 2, true);
+            let a = pool.try_acquire().unwrap().splice.unwrap();
+            let b = pool.try_acquire().unwrap().splice.unwrap();
+            assert!(a.enabled() && b.enabled());
+            let sock = std::os::unix::net::UnixStream::pair().unwrap().0;
+            assert_eq!(a.splice_in(sock.as_raw_fd(), 0, 0x1000), None);
+            assert!(!a.enabled() && !b.enabled());
+        }
+
+        #[test]
         fn test_buffer_pool_limit_clamped() {
             // A limit of 0 is clamped to 1, so the pool stays usable.
-            let pool = BufferPool::new(64, 0);
+            let pool = BufferPool::new(64, 0, false);
             assert!(pool.try_acquire().is_some());
             assert!(pool.try_acquire().is_none());
         }
