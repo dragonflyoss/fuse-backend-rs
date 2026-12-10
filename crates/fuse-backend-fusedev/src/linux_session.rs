@@ -902,7 +902,6 @@ fn is_torn_down(file: &File) -> bool {
 
 /// The minor device number of the last mount at `mountpoint`, an
 /// absolute path, in `mountinfo`, the format of /proc/self/mountinfo.
-#[cfg(any(test, feature = "uring"))]
 pub(crate) fn mount_minor(mountinfo: &str, mountpoint: &Path) -> Option<u32> {
     // mountinfo writes space, tab, newline and backslash as octal escapes.
     let mountpoint: String = mountpoint
@@ -925,8 +924,29 @@ pub(crate) fn mount_minor(mountinfo: &str, mountpoint: &Path) -> Option<u32> {
     })
 }
 
+/// Open the `abort` file of the connection of `session` in the fusectl file system.
+/// Writing to it ends the connection, like `umount -f`. Once the connection is gone, writes do
+/// nothing, so the file never ends a later connection that got the same number.
+///
+/// fusectl names connections after the minor number of the mount's device, which comes from
+/// /proc/self/mountinfo, because a stat() of the mountpoint would wait for a FUSE request that
+/// nobody serves yet. `FuseSession` keeps the mountpoint canonical, as mountinfo has it. A
+/// session mounted in another mount namespace is looked up in the mountinfo of that namespace.
+/// The file belongs to the user that mounted the file system.
+pub(crate) fn open_abort_file(session: &FuseSession) -> io::Result<File> {
+    let mountinfo = match session.target_mntns {
+        Some(pid) => std::fs::read_to_string(format!("/proc/{pid}/mountinfo"))?,
+        None => std::fs::read_to_string("/proc/self/mountinfo")?,
+    };
+    let minor = mount_minor(&mountinfo, session.mountpoint())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the mount isn't in mountinfo"))?;
+    OpenOptions::new()
+        .write(true)
+        .open(format!("/sys/fs/fuse/connections/{minor}/abort"))
+}
+
 /// The minor device number of the last mount at `mountpoint` in /proc/self/mountinfo.
-#[cfg(any(test, feature = "uring"))]
+#[cfg(test)]
 pub(crate) fn mount_minor_at(mountpoint: &Path) -> Option<u32> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     mount_minor(&mountinfo, mountpoint)
@@ -1299,6 +1319,7 @@ mod asyncio {
     use fuse_backend_core::async_runtime;
     use fuse_backend_core::buffer::Reader;
 
+    use crate::serving::WorkerActivity;
     use crate::{FuseBuf, FuseDevReaderExt, FuseDevWriter};
 
     /// Default limit on the number of concurrently processed requests.
@@ -1393,6 +1414,7 @@ mod asyncio {
         buf_size: usize,
         max_inflight: usize,
         leaked: Arc<AtomicUsize>,
+        activity: Option<WorkerActivity>,
     }
 
     impl<F: AsyncFileSystem + Sync> FuseDevTask<F> {
@@ -1468,6 +1490,7 @@ mod asyncio {
                 buf_size,
                 max_inflight: max_inflight.max(1),
                 leaked: Arc::default(),
+                activity: None,
             }
         }
 
@@ -1476,6 +1499,11 @@ mod asyncio {
         /// flight when the request was dropped or completed. See `async_file::TrackedRequest`.
         pub fn leaked_requests(&self) -> usize {
             self.leaked.load(Ordering::Relaxed)
+        }
+
+        /// Report whether the task serves requests to its serving layer.
+        pub(crate) fn report_activity(&mut self, activity: WorkerActivity) {
+            self.activity = Some(activity);
         }
 
         /// Handler to process fuse requests in asynchronous mode.
@@ -1617,6 +1645,11 @@ mod asyncio {
                     });
 
                     let result = loop {
+                        if inflight.is_empty() {
+                            if let Some(activity) = &self.activity {
+                                activity.idle();
+                            }
+                        }
                         tokio::select! {
                             biased;
                             // Complete in-flight requests first, see the function doc.
@@ -1650,6 +1683,9 @@ mod asyncio {
                         break 'serve;
                     }
                     Ok(Some(len)) => {
+                        if let Some(activity) = &self.activity {
+                            activity.busy();
+                        }
                         let request = handle_request(self.server.clone(), fd, buf, len);
                         // SAFETY: the request owns its buffer, which it returns, and an
                         // `Arc` of the server, so a leak keeps the file system alive too.
