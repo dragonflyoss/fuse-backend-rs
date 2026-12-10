@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fuse_backend_core::abi::fuse_abi::{stat64, statvfs64, CreateIn};
+use fuse_backend_core::abi::fuse_abi::{stat64, statvfs64, CreateIn, Statx};
 use fuse_backend_core::api::filesystem::{
     Context, DirEntry, Entry, FileSystem, FsOptions, GetxattrReply, ListxattrReply, OpenOptions,
     SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -59,6 +59,11 @@ impl FileSystem for OverlayFs {
             opts |= FsOptions::HANDLE_KILLPRIV_V2;
             self.killpriv_v2.store(true, Ordering::Relaxed);
         }
+
+        // Mirror CREATE_SUPP_GROUP like PassthroughFs. The overlay passes Context.supp_gid to
+        // its layers, and PassthroughFs layers adopt it. Behind a Vfs, the Vfs negotiates the
+        // flag itself.
+        opts |= capable & FsOptions::CREATE_SUPP_GROUP;
 
         if self.config.perfile_dax && capable.contains(FsOptions::PERFILE_DAX) {
             opts |= FsOptions::PERFILE_DAX;
@@ -546,6 +551,49 @@ impl FileSystem for OverlayFs {
         let node = self.lookup_node(ctx, inode, "")?;
         let (layer, _, inode) = node.first_layer_inode();
         let (st, _) = layer.getattr(ctx, inode, None)?;
+        Ok((st, self.config.attr_timeout))
+    }
+
+    // Like getattr(), the request goes to the layer that holds the file, so
+    // the reply carries that layer's birth time. After a copy-up that is the
+    // upper file's creation time, as for the kernel's own overlayfs. A layer
+    // without statx() answers ENOSYS, which a standalone mount passes on to
+    // let the kernel fall back to GETATTR; under a Vfs, the Vfs shields the
+    // connection from it.
+    fn statx(
+        &self,
+        ctx: &Context,
+        inode: Inode,
+        handle: Option<Handle>,
+        flags: u32,
+        mask: u32,
+    ) -> Result<(Statx, Duration)> {
+        trace!(
+            "STATX: inode: {}, handle: {}\n",
+            inode,
+            handle.unwrap_or_default()
+        );
+
+        if !self.no_open.load(Ordering::Relaxed) {
+            if let Some(h) = handle {
+                if let Some(hd) = self.handles.lock().unwrap().get(&h) {
+                    if let Some(ref rh) = hd.real_handle {
+                        let (st, _d) = rh.layer.statx(
+                            ctx,
+                            rh.inode,
+                            Some(rh.handle.load(Ordering::Relaxed)),
+                            flags,
+                            mask,
+                        )?;
+                        return Ok((st, self.config.attr_timeout));
+                    }
+                }
+            }
+        }
+
+        let node = self.lookup_node(ctx, inode, "")?;
+        let (layer, _, inode) = node.first_layer_inode();
+        let (st, _) = layer.statx(ctx, inode, None, flags, mask)?;
         Ok((st, self.config.attr_timeout))
     }
 

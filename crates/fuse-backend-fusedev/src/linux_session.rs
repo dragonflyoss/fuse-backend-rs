@@ -18,6 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::splice::SplicePipes;
 use crate::{FuseChannelExt, FuseDevReaderExt, FuseSessionExt};
 use fuse_backend_core::abi::fuse_abi::BackingMap;
 use mio::{Events, Poll, Token, Waker};
@@ -27,6 +28,7 @@ use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::epoll::{EpollEvent, EpollFlags};
 use nix::unistd::{getgid, getuid, read};
+use nix::NixPath;
 
 use super::{
     pagesize,
@@ -67,10 +69,13 @@ pub struct FuseSession {
     // fusermount binary, default to fusermount3
     fusermount: String,
     mount_flags: Option<MsFlags>,
-    // Set once detach() has unmounted the file system. A detached mount that is still in use
-    // keeps the connection up, so umount() and later detach() calls check this flag to avoid
-    // unmounting the mountpoint again. Another mount may be there by then.
+    splice_write: bool,
+    // Set once detach() has unmounted the file system, so umount() and later detach() calls
+    // don't unmount the mountpoint again. Another file system may be mounted there by then, and
+    // without a mount ID, is_unmounted() misses that while the detached mount is in use.
     detached: Mutex<bool>,
+    // The unique ID of the mount, on Linux 6.8+. See is_unmounted().
+    mount_id: Option<u64>,
 }
 
 impl FuseSession {
@@ -113,7 +118,9 @@ impl FuseSession {
             fusermount: FUSERMOUNT_BIN.to_string(),
             allow_other: true,
             mount_flags: None,
+            splice_write: false,
             detached: Mutex::new(false),
+            mount_id: None,
         })
     }
 
@@ -121,6 +128,22 @@ impl FuseSession {
     /// under the given mnt ns.
     pub fn set_target_mntns(&mut self, pid: Option<libc::pid_t>) {
         self.target_mntns = pid;
+    }
+
+    /// Send READ replies with `splice(2)` when the file system takes the data
+    /// from a file through `ZeroCopyWriter::write_from()`, as `PassthroughFs`
+    /// does. The data then goes from the file's page cache into the FUSE
+    /// request without a copy through user space. It's off by default.
+    ///
+    /// Channels created afterwards get two pipes each for this. A channel
+    /// copies the replies that don't fit in its pipes, and stops splicing if
+    /// the kernel refuses to. The pipes' slots count against the user's
+    /// `/proc/sys/fs/pipe-user-pages-soft`. An unprivileged daemon with many
+    /// workers serving large READs can reach that limit, and from then on
+    /// every new pipe of that user gets two slots. `AsyncFuseServing` and the
+    /// io_uring queues of `UringFuseServing` don't splice.
+    pub fn set_splice_write(&mut self, splice: bool) {
+        self.splice_write = splice;
     }
 
     /// Set fusermount binary, default to fusermount3.
@@ -222,6 +245,10 @@ impl FuseSession {
         if self.readonly {
             flags |= MsFlags::MS_RDONLY;
         }
+        // On older kernels, the statx after the mount may send a FUSE request that nobody serves
+        // yet, so check for unique mount IDs first. The statx can't see another namespace.
+        let has_mount_ids =
+            self.target_mntns.is_none() && unique_mount_id(&self.mountpoint).is_some();
         let (file, socket) = fuse_kern_mount(
             &self.mountpoint,
             &self.fsname,
@@ -237,6 +264,9 @@ impl FuseSession {
             .map_err(|e| SessionFailure(format!("set fd nonblocking: {e}")))?;
         self.file = Some(file);
         self.keep_alive = socket;
+        self.mount_id = has_mount_ids
+            .then(|| unique_mount_id(&self.mountpoint))
+            .flatten();
         *self
             .detached
             .get_mut()
@@ -246,20 +276,29 @@ impl FuseSession {
     }
 
     /// Destroy a fuse session.
+    ///
+    /// On Linux 6.8+, unless the session mounted in another namespace, this unmounts the session's
+    /// own mount even after an abort through `/sys/fs/fuse/connections`, and never a file system
+    /// mounted at the mountpoint since.
     pub fn umount(&mut self) -> Result<()> {
         let detached = std::mem::take(
             self.detached
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        // Forget the ID, so it doesn't apply to a file set later with set_fuse_file().
+        let mount_id = self.mount_id.take();
         // If we have a keep_alive socket, just drop it,
         // and let fusermount do the unmount.
         if let (None, Some(file)) = (self.keep_alive.take(), self.file.take()) {
-            if detached {
-                // detach() already unmounted it, so just close the fd.
+            // Just close the fd if detach() or someone else unmounted it already.
+            if detached || is_unmounted(&file, &self.mountpoint, mount_id) {
                 return Ok(());
             }
-            fuse_kern_umount(&self.mountpoint, file, &self.fusermount, self.target_mntns)
+            // Drop to close fuse session fd, otherwise synchronous umount can recurse into
+            // filesystem and cause deadlock.
+            drop(file);
+            fuse_lazy_umount(&self.mountpoint, &self.fusermount, self.target_mntns)
         } else {
             Ok(())
         }
@@ -275,15 +314,14 @@ impl FuseSession {
     /// It unmounts at most once, and a later `umount()` doesn't unmount again. So neither of them
     /// unmounts another file system mounted at the mountpoint after the detach. With
     /// `auto_unmount`, fusermount still unmounts the mountpoint once `umount()` closes the session.
-    /// Like `umount()`, it does nothing once the connection is torn down. That includes a
-    /// connection aborted through `/sys/fs/fuse/connections` whose mount is still in place.
+    /// Like `umount()`, it does nothing once the file system is unmounted.
     pub fn detach(&self) -> Result<()> {
         let Some(file) = &self.file else {
             return Ok(());
         };
         // Hold the lock across the unmount, so concurrent calls unmount only once.
         let mut detached = self.detached.lock().unwrap_or_else(PoisonError::into_inner);
-        if *detached || is_torn_down(file) {
+        if *detached || is_unmounted(file, &self.mountpoint, self.mount_id) {
             return Ok(());
         }
         fuse_lazy_umount(&self.mountpoint, &self.fusermount, self.target_mntns)?;
@@ -297,7 +335,7 @@ impl FuseSession {
             let file = file
                 .try_clone()
                 .map_err(|e| SessionFailure(format!("dup fd: {e}")))?;
-            let channel = FuseChannel::new(file, self.bufsize)?;
+            let channel = FuseChannel::new(file, self.bufsize, self.splice_pipes())?;
             let waker = channel.get_waker();
             self.add_waker(waker)?;
 
@@ -318,7 +356,20 @@ impl FuseSession {
     /// Requires kernel support for `FUSE_DEV_IOC_CLONE` (kernel >= 4.2).
     pub fn new_blocking_channel(&self) -> Result<BlockingFuseChannel> {
         let file = self.clone_fuse_file()?;
-        Ok(BlockingFuseChannel::new(file, self.bufsize))
+        Ok(BlockingFuseChannel::new(
+            file,
+            self.bufsize,
+            self.splice_pipes(),
+        ))
+    }
+
+    fn splice_pipes(&self) -> Option<SplicePipes> {
+        if !self.splice_write {
+            return None;
+        }
+        SplicePipes::new()
+            .inspect_err(|e| warn!("fuse: can't create splice pipes, copying READ replies: {e}"))
+            .ok()
     }
 
     /// Wake channel loop and exit
@@ -370,10 +421,11 @@ pub struct FuseChannel {
     waker: Arc<Waker>,
     buf: Vec<u8>,
     events: Events,
+    splice: Option<SplicePipes>,
 }
 
 impl FuseChannel {
-    fn new(file: File, bufsize: usize) -> Result<Self> {
+    fn new(file: File, bufsize: usize, splice: Option<SplicePipes>) -> Result<Self> {
         let poll = Poll::new().map_err(|e| SessionFailure(format!("epoll create: {e}")))?;
         let waker = Waker::new(poll.registry(), EXIT_FUSE_EVENT)
             .map_err(|e| SessionFailure(format!("epoll register session fd: {e}")))?;
@@ -439,6 +491,7 @@ impl FuseChannel {
             waker,
             buf: vec![0x0u8; bufsize],
             events: Events::with_capacity(POLL_EVENTS_CAPACITY),
+            splice,
         })
     }
 
@@ -501,7 +554,9 @@ impl FuseChannel {
                         // Reader::new() and Writer::new() should always return success.
                         let reader =
                             Reader::from_fuse_buffer(FuseBuf::new(&mut self.buf[..len])).unwrap();
-                        let writer = FuseDevWriter::new(fd, buf).unwrap();
+                        let writer = FuseDevWriter::new(fd, buf)
+                            .unwrap()
+                            .with_splice(self.splice.as_ref());
                         return Ok(Some((reader, writer)));
                     }
                     Err(e) => match e {
@@ -557,13 +612,15 @@ impl FuseChannel {
 pub struct BlockingFuseChannel {
     file: File,
     buf: Vec<u8>,
+    splice: Option<SplicePipes>,
 }
 
 impl BlockingFuseChannel {
-    fn new(file: File, bufsize: usize) -> Self {
+    fn new(file: File, bufsize: usize, splice: Option<SplicePipes>) -> Self {
         BlockingFuseChannel {
             file,
             buf: vec![0x0u8; bufsize],
+            splice,
         }
     }
 
@@ -592,7 +649,9 @@ impl BlockingFuseChannel {
                     // Reader::new() and Writer::new() should always return success.
                     let reader =
                         Reader::from_fuse_buffer(FuseBuf::new(&mut self.buf[..len])).unwrap();
-                    let writer = FuseDevWriter::new(fd, buf).unwrap();
+                    let writer = FuseDevWriter::new(fd, buf)
+                        .unwrap()
+                        .with_splice(self.splice.as_ref());
                     return Ok(Some((reader, writer)));
                 }
                 Err(e) => match e {
@@ -834,28 +893,88 @@ fn fuse_fusermount_mount(
     }
 }
 
-/// Whether the file system is unmounted already, or its connection was aborted through
-/// /sys/fs/fuse/connections/NNN/abort. In both cases the fuse fd reports only POLLERR.
+/// Whether the connection is torn down, by an unmount or by an abort through
+/// /sys/fs/fuse/connections/NNN/abort. Either way the fuse fd reports only POLLERR.
 fn is_torn_down(file: &File) -> bool {
     let mut fds = [PollFd::new(file.as_fd(), PollFlags::empty())];
     poll(&mut fds, PollTimeout::from(0u16)).is_ok() && fds[0].revents() == Some(PollFlags::POLLERR)
 }
 
-/// Umount a fuse file system
-fn fuse_kern_umount(
-    mountpoint: &Path,
-    file: File,
-    fusermount: &str,
-    target_mntns: Option<libc::pid_t>,
-) -> Result<()> {
-    if is_torn_down(&file) {
-        return Ok(());
-    }
+/// The minor device number of the last mount at `mountpoint`, an
+/// absolute path, in `mountinfo`, the format of /proc/self/mountinfo.
+#[cfg(any(test, feature = "uring"))]
+pub(crate) fn mount_minor(mountinfo: &str, mountpoint: &Path) -> Option<u32> {
+    // mountinfo writes space, tab, newline and backslash as octal escapes.
+    let mountpoint: String = mountpoint
+        .to_str()?
+        .chars()
+        .map(|c| match c {
+            ' ' | '\t' | '\n' | '\\' => format!("\\{:03o}", c as u32),
+            c => c.to_string(),
+        })
+        .collect();
+    mountinfo.lines().rev().find_map(|line| {
+        // ID, parent ID, major:minor, root, mount point, ...
+        let mut fields = line.split(' ');
+        let dev = fields.nth(2)?;
+        let point = fields.nth(1)?;
+        if point != mountpoint {
+            return None;
+        }
+        dev.split_once(':')?.1.parse().ok()
+    })
+}
 
-    // Drop to close fuse session fd, otherwise synchronous umount can recurse into filesystem and
-    // cause deadlock.
-    drop(file);
-    fuse_lazy_umount(mountpoint, fusermount, target_mntns)
+/// The minor device number of the last mount at `mountpoint` in /proc/self/mountinfo.
+#[cfg(any(test, feature = "uring"))]
+pub(crate) fn mount_minor_at(mountpoint: &Path) -> Option<u32> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mount_minor(&mountinfo, mountpoint)
+}
+
+/// Whether the file system is unmounted. With the unique `mount_id` of the mount, that's whether
+/// the mount at the mountpoint has another ID. The connection alone can't tell. A mount unmounted
+/// from outside keeps it up while a file on it is open or another mount namespace holds a copy,
+/// and an abort through /sys/fs/fuse/connections tears it down but keeps the mount.
+/// Without an ID, or if the statx fails, a torn down connection counts as unmounted.
+fn is_unmounted(file: &File, mountpoint: &Path, mount_id: Option<u64>) -> bool {
+    match mount_id.map(|id| (id, unique_mount_id(mountpoint))) {
+        Some((id, Some(current))) => current != id,
+        _ => is_torn_down(file),
+    }
+}
+
+/// The unique ID of the mount at `mountpoint`, on Linux 6.8+. The kernel never reuses one.
+fn unique_mount_id(mountpoint: &Path) -> Option<u64> {
+    // From the uapi headers, because older libc releases lack these flags, and statx() on musl.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Statx {
+        stx_mask: u32,
+        _blksize: u32,
+        _fields: [u64; 17],
+        stx_mnt_id: u64,
+        _spare: [u64; 13],
+    }
+    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+    const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
+
+    let mut stx = Statx::default();
+    // Safe because stx has the size of a struct statx, and the kernel writes nothing else.
+    let res = mountpoint
+        .with_nix_path(|path| unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                // Don't let FUSE refresh the attributes with a GETATTR, or set off an automount.
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | AT_STATX_DONT_SYNC,
+                STATX_MNT_ID_UNIQUE,
+                &mut stx as *mut Statx,
+            )
+        })
+        .ok()?;
+    (res == 0 && stx.stx_mask & STATX_MNT_ID_UNIQUE != 0).then_some(stx.stx_mnt_id)
 }
 
 /// Detach a fuse file system from the mount tree. Fall back to fusermount if umount2() fails
@@ -958,6 +1077,7 @@ pub fn fuse_backing_close(fuse_file: &File, backing_id: u32) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::fs::File;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use vmm_sys_util::tempdir::TempDir;
 
@@ -974,7 +1094,7 @@ mod tests {
     #[test]
     fn test_new_channel() {
         let file = File::from(nix::unistd::dup(std::io::stdout()).unwrap());
-        let _ = FuseChannel::new(file, 3).unwrap();
+        let _ = FuseChannel::new(file, 3, None).unwrap();
     }
 
     #[test]
@@ -1053,6 +1173,103 @@ mod tests {
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
         thread.join().unwrap();
     }
+
+    #[test]
+    fn test_mount_minor() {
+        let info = "22 1 0:21 / /proc rw - proc proc rw\n\
+                    95 30 0:84 / /tmp/a rw - fuse.x x rw\n\
+                    96 30 0:86 / /tmp/a rw - fuse.x x rw\n";
+        // The last mount at a path is the one in effect.
+        assert_eq!(mount_minor(info, "/tmp/a".as_ref()), Some(86));
+        assert_eq!(mount_minor(info, "/tmp/b".as_ref()), None);
+        // Special characters are octal escapes.
+        let info = "97 30 0:88 / /tmp/a\\040b rw - fuse.x x rw\n";
+        assert_eq!(mount_minor(info, "/tmp/a b".as_ref()), Some(88));
+    }
+
+    /// A connection aborted through /sys/fs/fuse/connections keeps its mount
+    /// until the session unmounts it.
+    #[test]
+    fn test_umount_aborted_connection() {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("not root, skipping");
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let mnt = dir.as_path().join("mount point");
+        std::fs::create_dir(&mnt).unwrap();
+        let mut se = FuseSession::new(&mnt, "abort_test", "", false).unwrap();
+        se.mount().unwrap();
+        if se.mount_id.is_none() {
+            eprintln!("the kernel has no unique mount IDs, skipping");
+            return;
+        }
+        let mountpoint = se.mountpoint().to_owned();
+        let minor = mount_minor_at(&mountpoint).unwrap();
+        let abort = format!("/sys/fs/fuse/connections/{minor}/abort");
+        if std::fs::write(abort, b"1").is_err() {
+            eprintln!("fusectl isn't mounted, skipping");
+            return;
+        }
+        assert!(is_torn_down(se.get_fuse_file().unwrap()));
+
+        drop(se);
+        assert_eq!(mount_minor_at(&mountpoint), None);
+    }
+
+    /// Unmount the session from outside, mount a tmpfs in its place, and check that dropping
+    /// the session leaves the tmpfs alone. With `in_use`, a file open on the detached mount keeps
+    /// its connection up.
+    fn check_umount_spares_later_mount(in_use: bool) {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("not root, skipping");
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let mut se = FuseSession::new(dir.as_path(), "spare_test", "", false).unwrap();
+        se.mount().unwrap();
+        if in_use && se.mount_id.is_none() {
+            eprintln!("the kernel has no unique mount IDs, skipping");
+            return;
+        }
+        let mountpoint = se.mountpoint().to_owned();
+        // Nobody serves the connection, and an O_PATH open sends it no request.
+        let file = in_use.then(|| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(&mountpoint)
+                .unwrap()
+        });
+        umount2(&mountpoint, MntFlags::MNT_DETACH).unwrap();
+        assert_eq!(is_torn_down(se.get_fuse_file().unwrap()), !in_use);
+        mount(
+            Some("tmpfs"),
+            &mountpoint,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+
+        drop(se);
+        assert!(mount_minor_at(&mountpoint).is_some());
+        umount2(&mountpoint, MntFlags::MNT_DETACH).unwrap();
+        drop(file);
+    }
+
+    /// Once the file system is unmounted from outside, another one may be
+    /// mounted in its place, and the session leaves that one alone.
+    #[test]
+    fn test_umount_spares_later_mount() {
+        check_umount_spares_later_mount(false);
+    }
+
+    /// The same while the detached mount is in use, so its connection is still up.
+    #[test]
+    fn test_umount_spares_later_mount_in_use() {
+        check_umount_spares_later_mount(true);
+    }
 }
 
 #[cfg(feature = "async-io")]
@@ -1062,9 +1279,10 @@ pub use asyncio::FuseDevTask;
 /// Task context to handle fuse request in asynchronous mode.
 mod asyncio {
     use std::cell::{Cell, RefCell};
+    use std::future::Future;
     use std::os::fd::AsFd;
     use std::os::unix::io::{AsRawFd, RawFd};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1077,9 +1295,9 @@ mod asyncio {
 
     use fuse_backend_core::api::filesystem::AsyncFileSystem;
     use fuse_backend_core::api::server::Server;
-    use fuse_backend_core::async_file::File as AsyncFile;
+    use fuse_backend_core::async_file::{File as AsyncFile, TrackedRequest};
+    use fuse_backend_core::async_runtime;
     use fuse_backend_core::buffer::Reader;
-    use fuse_backend_core::file_buf::FileVolatileBuf;
 
     use crate::{FuseBuf, FuseDevReaderExt, FuseDevWriter};
 
@@ -1099,7 +1317,8 @@ mod asyncio {
     /// exhausted, the caller serves in-flight requests first instead of
     /// reading new ones (back pressure), and unread requests queue up in
     /// the kernel, which throttles the clients on its own once its queues
-    /// fill up.
+    /// fill up. A buffer leaked with its request doesn't count against the
+    /// limit, see `release_done()`, so the limit doesn't bound leaks.
     struct BufferPool {
         free: RefCell<Vec<Vec<u8>>>,
         created: Cell<usize>,
@@ -1135,6 +1354,15 @@ mod asyncio {
         fn release(&self, buf: Vec<u8>) {
             self.free.borrow_mut().push(buf);
         }
+
+        /// Return the buffer of a completed request, or, if the request
+        /// leaked it, let the pool allocate another one in its place.
+        fn release_done(&self, buf: Option<Vec<u8>>) {
+            match buf {
+                Some(buf) => self.release(buf),
+                None => self.created.set(self.created.get() - 1),
+            }
+        }
     }
 
     /// Task context to handle fuse request in asynchronous mode.
@@ -1164,6 +1392,7 @@ mod asyncio {
         server: Arc<Server<F>>,
         buf_size: usize,
         max_inflight: usize,
+        leaked: Arc<AtomicUsize>,
     }
 
     impl<F: AsyncFileSystem + Sync> FuseDevTask<F> {
@@ -1238,7 +1467,15 @@ mod asyncio {
                 state,
                 buf_size,
                 max_inflight: max_inflight.max(1),
+                leaked: Arc::default(),
             }
+        }
+
+        /// The number of requests that this task leaked, each with a request buffer of
+        /// `buf_size` bytes and a reference to the server, because IO into the buffer was in
+        /// flight when the request was dropped or completed. See `async_file::TrackedRequest`.
+        pub fn leaked_requests(&self) -> usize {
+            self.leaked.load(Ordering::Relaxed)
         }
 
         /// Handler to process fuse requests in asynchronous mode.
@@ -1284,11 +1521,12 @@ mod asyncio {
         /// `new()`, keep a duplicate from `File::try_clone()` to hand the file description to the
         /// new server.
         ///
-        /// Don't drop this future with tokio-uring while the session is up. tokio-uring doesn't
-        /// cancel the read pending in the kernel, so the kernel copies the next request into the
-        /// request buffer that the drop freed, and nothing answers that request until another
-        /// `notify_resend()`. To stop such a task, set `state` and let it serve one more request,
-        /// or tear the session down.
+        /// With tokio-uring, dropping this future is safe, for example in a `select!` with a
+        /// shutdown signal, but it doesn't cancel the IO in the kernel. The read that waits for a
+        /// request owns its buffer, and the kernel can still copy the next request into it.
+        /// Nothing answers that request until another `notify_resend()`, so for a takeover, set
+        /// `state` and let the task serve one more request instead. A request with IO into its
+        /// buffer in flight is leaked, see `leaked_requests()` and `async_file::File`.
         ///
         /// Note: when driven by the tokio-uring runtime, io_uring submission queue entries
         /// are submitted to the kernel whenever the runtime parks, so the driving future
@@ -1298,7 +1536,9 @@ mod asyncio {
         ///
         /// With the tokio runtime, the task waits for requests through the IO driver of the
         /// tokio runtime that polls it, and panics if that runtime has IO disabled. If no tokio
-        /// runtime polls it, it retries reads in a loop.
+        /// runtime polls it, it retries reads in a loop. A task that keeps finding requests
+        /// yields every few requests with `async_runtime::park()`, so that the runtime's
+        /// timers, IO and other tasks run.
         pub async fn poll_handler(&mut self) {
             // TODO: register the request buffers as io uring buffers.
             let fd = self.file.as_raw_fd();
@@ -1338,6 +1578,8 @@ mod asyncio {
             };
             let pool = BufferPool::new(self.buf_size, self.max_inflight);
             let mut inflight = FuturesUnordered::new();
+            // See `PARK_AFTER_READS`.
+            let mut reads_without_wait = 0;
 
             'serve: while !self.state.load(Ordering::Acquire) {
                 // Get a buffer for the next request. If the pool is exhausted,
@@ -1346,8 +1588,8 @@ mod asyncio {
                 let mut buf = match pool.try_acquire() {
                     Some(buf) => buf,
                     None => {
-                        if let Some(buf) = inflight.next().await {
-                            pool.release(buf);
+                        if let Some(done) = inflight.next().await {
+                            pool.release_done(done);
                             continue 'serve;
                         }
                         // Unreachable: the pool never hands out more buffers
@@ -1362,25 +1604,36 @@ mod asyncio {
                 // of the read future, so that its borrow of `buf` ends before
                 // the buffer is handed over to a request or the pool.
                 let read_result = {
-                    let read = read_request(&self.file, ready.as_ref(), &self.state, &mut buf);
-                    tokio::pin!(read);
+                    let park = reads_without_wait >= PARK_AFTER_READS;
+                    let inner =
+                        read_request(&self.file, ready.as_ref(), &self.state, &mut buf, park);
+                    tokio::pin!(inner);
+                    // Whether the read returned to the runtime before it completed.
+                    let mut waited = false;
+                    let mut read = std::future::poll_fn(|cx| {
+                        let poll = inner.as_mut().poll(cx);
+                        waited |= poll.is_pending();
+                        poll
+                    });
 
-                    loop {
+                    let result = loop {
                         tokio::select! {
                             biased;
                             // Complete in-flight requests first, see the function doc.
                             res = inflight.next(), if !inflight.is_empty() => {
                                 // Safe: the set is non-empty, so next() only returns
                                 // once a request future has completed.
-                                pool.release(res.unwrap());
+                                pool.release_done(res.unwrap());
                             }
                             result = &mut read => {
                                 break result;
                             }
                         }
-                    }
+                    };
+                    reads_without_wait = if waited { 0 } else { reads_without_wait + 1 };
                     // The read future has completed, so dropping it can't cancel
                     // an in-flight read and lose a request anymore.
+                    result
                 };
 
                 match read_result {
@@ -1397,8 +1650,11 @@ mod asyncio {
                         break 'serve;
                     }
                     Ok(Some(len)) => {
-                        let server = self.server.clone();
-                        inflight.push(handle_request(server, fd, buf, len));
+                        let request = handle_request(self.server.clone(), fd, buf, len);
+                        // SAFETY: the request owns its buffer, which it returns, and an
+                        // `Arc` of the server, so a leak keeps the file system alive too.
+                        let request = unsafe { TrackedRequest::new(request, self.leaked.clone()) };
+                        inflight.push(request);
                     }
                     Err(e) => {
                         pool.release(buf);
@@ -1428,6 +1684,7 @@ mod asyncio {
                                 // and reactor events are processed). Yield to
                                 // the runtime before retrying instead.
                                 tokio::task::yield_now().await;
+                                reads_without_wait = 0;
                                 continue 'serve;
                             }
                             _ => {
@@ -1446,8 +1703,8 @@ mod asyncio {
 
             // Drain all in-flight requests before returning, so quiescing the
             // task doesn't drop requests without a reply.
-            while let Some(buf) = inflight.next().await {
-                pool.release(buf);
+            while let Some(done) = inflight.next().await {
+                pool.release_done(done);
             }
 
             // TODO: unregister the request buffers as io uring buffers.
@@ -1456,6 +1713,16 @@ mod asyncio {
 
     /// How often a task waiting for a request checks its `state` flag.
     const STATE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+    /// How many requests a task reads in a row, without its read returning to the runtime,
+    /// before it lets the runtime park with `async_runtime::park()`.
+    ///
+    /// With tokio, a task whose fd stays readable finds the next request at once, because
+    /// `AsyncFd::ready()` takes none of the task's budget and the read doesn't wait. It would
+    /// never return to its runtime, and the runtime's timers, IO and other tasks wouldn't run.
+    /// With tokio-uring, every read is io_uring IO that waits for the runtime to park. Parking
+    /// every 8 requests cost 32 fio jobs 3% of their IOPS on tokio.
+    const PARK_AFTER_READS: u32 = 64;
 
     /// A `TimerFd` that exposes the raw fd tokio's `AsyncFd` needs.
     ///
@@ -1542,13 +1809,22 @@ mod asyncio {
     /// `state` asks the task to stop while it waits for one.
     ///
     /// With `ready`, wait until the fd is readable before each read, and wait
-    /// again if the read finds no request.
+    /// again if the read finds no request. With `park`, let the runtime park
+    /// first, see `PARK_AFTER_READS`.
+    ///
+    /// The read owns the buffer until it completes. A drop of this future
+    /// during the read leaves `buf` empty, and tokio-uring frees the buffer
+    /// later.
     async fn read_request(
         file: &AsyncFile,
         ready: Option<&DeviceReadiness>,
         state: &AtomicBool,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
+        park: bool,
     ) -> std::io::Result<Option<usize>> {
+        if park {
+            async_runtime::park().await;
+        }
         loop {
             let guard = match ready {
                 Some(ready) => loop {
@@ -1561,9 +1837,8 @@ mod asyncio {
                 },
                 None => None,
             };
-            // Safe because `vbuf` doesn't out-live `buf`.
-            let vbuf = unsafe { FileVolatileBuf::new(buf) };
-            let (result, _vbuf) = file.async_read_at(vbuf, 0).await;
+            let (result, read_buf) = file.async_read_owned_at(std::mem::take(buf), 0).await;
+            *buf = read_buf;
             match (result, guard) {
                 (Err(e), Some(mut guard)) if e.raw_os_error() == Some(libc::EAGAIN) => {
                     guard.clear_ready();
@@ -1644,6 +1919,24 @@ mod asyncio {
             assert!(pool.try_acquire().is_none());
             pool.release(buf2);
             pool.release(buf3);
+        }
+
+        #[test]
+        fn test_buffer_pool_leaked_buffer() {
+            let pool = BufferPool::new(64, 1);
+            let buf = pool.try_acquire().unwrap();
+            assert!(pool.try_acquire().is_none());
+
+            // A leaked buffer makes room for a new one.
+            std::mem::forget(buf);
+            pool.release_done(None);
+            let buf = pool.try_acquire().unwrap();
+            assert!(pool.try_acquire().is_none());
+
+            // A returned buffer goes back to the free list.
+            pool.release_done(Some(buf));
+            assert!(pool.try_acquire().is_some());
+            assert!(pool.try_acquire().is_none());
         }
 
         #[test]

@@ -42,9 +42,11 @@ impl FileSetLen for File {
 
 /// A trait similar to `Read` and `Write`, but uses [FileVolatileSlice] objects as data buffers.
 pub trait FileReadWriteVolatile {
-    /// The file descriptor behind this file, if it has one. A transport
-    /// uses it to move data between the file and memory the server can't
-    /// map, such as the client pages of FUSE-over-io_uring zero-copy.
+    /// The file descriptor behind this file, if it has one. A transport can
+    /// use it to move the file's data with a syscall such as `splice(2)`
+    /// instead of copying it through memory. It also lets a transport move
+    /// data between the file and memory the server can't map, such as the
+    /// client pages of FUSE-over-io_uring zero-copy.
     fn raw_fd(&self) -> Option<RawFd> {
         None
     }
@@ -480,6 +482,10 @@ mod async_io {
     /// The asynchronous IO framework provided by [tokio-uring](https://docs.rs/tokio-uring/latest/tokio_uring/)
     /// needs to take ownership of data buffers during asynchronous IO operations.
     /// The [AsyncFileReadWriteVolatile] trait is designed to support io-uring based asynchronous IO.
+    ///
+    /// The buffers point into memory that the caller frees or reuses once the future completes or
+    /// is dropped, so an implementation must not touch them after that. See [File] for how its
+    /// io_uring IO keeps to that.
     #[async_trait::async_trait(?Send)]
     pub trait AsyncFileReadWriteVolatile {
         /// Read bytes from this file at `offset` into the given slice in asynchronous mode.
@@ -955,8 +961,8 @@ mod async_io {
         }
 
         /// Vectored IO moves the right data through many buffers. The runtime's own file uses
-        /// io_uring when the runtime does, a borrowed descriptor follows the runtime, and a tokio
-        /// file always makes blocking syscalls.
+        /// io_uring when the runtime does, a borrowed descriptor follows the runtime unless it was
+        /// borrowed to block, and a tokio file always makes blocking syscalls.
         #[test]
         fn async_vectored_io_data() {
             let dir = tempfile::tempdir().unwrap();
@@ -980,10 +986,12 @@ mod async_io {
             let many_read_sizes = vec![4; 1200];
 
             let owner = open("borrowed");
+            let blocking = open("blocking");
             block_on(async {
                 let files = [
                     File::from_std_file(open("runtime")),
                     File::borrow_fd(owner.as_raw_fd(), Arc::new(())),
+                    File::borrow_fd_blocking(blocking.as_raw_fd(), Arc::new(())),
                     File::Tokio(tokio::fs::File::from_std(open("tokio"))),
                 ];
                 for file in files.iter() {

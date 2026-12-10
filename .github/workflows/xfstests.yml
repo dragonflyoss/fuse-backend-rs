@@ -1,10 +1,39 @@
 name: xfstests
 
 on:
-  push:
-    branches: '*'
+  # Runner budget (2026-11-25): these suites used to run on every push
+  # to every branch and on every pull request, which together with the
+  # arch matrix in rust.yml saturated the shared org runner pool (see
+  # the note there) and got Actions disabled repo-wide. They now run
+  # nightly, on demand through the suite input, and when a maintainer
+  # adds the `run-heavy-ci` label: once the always-on checks pass, that
+  # label runs the suites as PR checks for an early preview. The label
+  # gates the add event only — a later push re-skips the jobs until the
+  # label is removed and re-added. The enforced gate is the merge queue:
+  # the suites are required checks, so the workflow also triggers on
+  # ordinary PR events, where every job is skipped — GitHub counts a
+  # skipped check as passed, which lets the PR enter the queue. On
+  # merge_group events every suite runs for real on the merge candidate,
+  # and the PR merges only when they are all green. Removing the label
+  # re-skips the jobs, clearing a failed preview without a new push.
+  # Each job is bounded by timeout-minutes: a hung FUSE request never
+  # returns, and these jobs gate the merge queue, so a hang must fail
+  # loudly instead of holding a runner for GitHub's 360-minute default.
   pull_request:
     branches: [ master ]
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'e2e suite to run'
+        type: choice
+        options: [all, xfstests-passthrough, xfstests-passthrough-modes, xfstests-overlay, unionmount, hardlink]
+        default: all
+  schedule:
+    # Nightly, staggered after rust.yml's full-matrix run (03:10 UTC);
+    # schedule events run the default branch's copy of this workflow.
+    - cron: '10 3 * * *'
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,6 +42,15 @@ env:
 jobs:
   xfstests_on_passthrough:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || github.event.inputs.suite == 'all'
+      || github.event.inputs.suite == 'xfstests-passthrough'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -26,13 +64,73 @@ jobs:
       run: |
         cargo build --release -p passthrough
         sudo install -t /usr/sbin/ -m 700 ./target/release/passthrough
+    # A full run takes about 30 minutes. A timeout on the step rather than the
+    # job lets the daemon log step still run.
     - name: Setup and run xfstest
+      timeout-minutes: 45
       run: |
         cd $GITHUB_WORKSPACE
-        sudo ./tests/scripts/xfstests_pathr.sh
+        sudo ./tests/scripts/xfstests_pathr.sh default
+    # The mount helper starts the daemon in the background, so only the log
+    # shows why a daemon failed to start. A job that fails before the first
+    # mount has no log.
+    - name: Show the daemon log
+      if: failure()
+      run: if [ -f /tmp/testpassthrough.log ]; then sudo tail -n 200 /tmp/testpassthrough.log; fi
+
+  # The other daemon modes of xfstests_pathr.sh, as a matrix. They run only
+  # nightly and on demand: each holds a runner for another half hour, and a
+  # matrix reports different check names when skipped and when run, so it
+  # can't be a required check of the merge queue.
+  xfstests_on_passthrough_modes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: >-
+      github.event_name == 'schedule'
+      || github.event.inputs.suite == 'all'
+      || github.event.inputs.suite == 'xfstests-passthrough-modes'
+    strategy:
+      fail-fast: false
+      matrix:
+        # See tests/scripts/xfstests_pathr.sh.
+        mode: [sync, async-tokio, async-tokio-uring, uring, no-writeback, kernel-passthrough]
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: Build passthrough binary
+      run: |
+        cargo build --release -p passthrough
+        sudo install -t /usr/sbin/ -m 700 ./target/release/passthrough
+    # The runners' kernel has FUSE-over-io_uring built in but off by default.
+    - name: Enable FUSE-over-io_uring
+      if: matrix.mode == 'uring'
+      run: echo 1 | sudo tee /sys/module/fuse/parameters/enable_uring
+    - name: Setup and run xfstest
+      timeout-minutes: 45
+      run: |
+        cd $GITHUB_WORKSPACE
+        sudo ./tests/scripts/xfstests_pathr.sh ${{ matrix.mode }}
+    - name: Show the daemon log
+      if: failure()
+      run: if [ -f /tmp/testpassthrough.log ]; then sudo tail -n 200 /tmp/testpassthrough.log; fi
 
   xfstests_on_overlayfs:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || github.event.inputs.suite == 'all'
+      || github.event.inputs.suite == 'xfstests-overlay'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -53,6 +151,15 @@ jobs:
 
   unionmount_testsuite_on_overlayfs:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || github.event.inputs.suite == 'all'
+      || github.event.inputs.suite == 'unionmount'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -73,6 +180,15 @@ jobs:
 
   hardlink_e2e_on_overlayfs:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || github.event.inputs.suite == 'all'
+      || github.event.inputs.suite == 'hardlink'
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
     steps:
     - name: Checkout
       uses: actions/checkout@v4

@@ -21,7 +21,7 @@
   arrives (`serving` is now gated to the OSes that have one, and the
   Linux-only `mio`/`vmm-sys-util` deps are target-gated), proven by new
   `cargo build -p fuse-backend-fusedev` rows (default and `async-io`) in
-  `make check-freebsd`. 0.32 is deliberately not taken (released days
+  `gmake check-freebsd`. 0.32 is deliberately not taken (released days
   earlier, its accept/accept4 fd-type breakage buys nothing here).
   Related cleanup: the macFUSE session's few CoreFoundation declarations
   (`CFStringCreateWithBytes`/`CFURLCreateWithFileSystemPath`/`CFRelease`)
@@ -32,6 +32,43 @@
   directly by the fusedev build script.
 
 ### Added
+- [371](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/371): `FuseSession::set_splice_write()` makes the Linux
+  channels send READ replies with `splice(2)` when the file system serves the
+  data from a file through `ZeroCopyWriter::write_from()`, as `PassthroughFs`
+  does, so the data goes from the page cache into the FUSE request without a
+  copy through the server. `FileReadWriteVolatile::raw_fd()` gives the
+  transport the file descriptor. A channel falls back to copying when the
+  kernel can't splice. It's off by default, because the pipes count against
+  the user's `pipe-user-pages-soft`.
+- [320](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/320): `VfsOptions::pseudo_dir_mode`, `pseudo_dir_uid` and `pseudo_dir_gid` set the
+  permission bits, owner and group of the directories `Vfs` serves itself: its root while no file
+  system is mounted at `/`, and the directories on the path to each mount point. The defaults
+  keep today's root-owned `0777` ([#148](https://github.com/cloud-hypervisor/fuse-backend-rs/issues/148)).
+- [330](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/330): `Server` sends the other FUSE notifications: `notify_delete()`,
+  `notify_store()`, `notify_retrieve()`, `notify_expire_entry()` (Linux 6.2, needs
+  `FsOptions::HAS_EXPIRE_ONLY`, which `Vfs` now negotiates), `notify_increment_epoch()` (Linux
+  6.16) and `notify_prune()` (Linux 6.17). `Vfs` passes NOTIFY_REPLY on to the mounted file
+  system.
+- [331](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/331): `Server::notify_poll_wakeup()` wakes the poll(2) calls that wait for a file. It
+  takes the kernel handle that `FileSystem::poll()` gets along with `POLL_SCHEDULE_NOTIFY`. `Vfs`
+  passes POLL requests on to the mounted file systems.
+- [332](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/332): Fuzz the request server. The `server` and `async_server` targets under `fuzz/`
+  feed arbitrary requests to `handle_message()` and `async_handle_message()`. They check that
+  the server doesn't panic, that a request taking no reply gets none, and that every other
+  request gets exactly one well formed reply. The harness lives in the `fuzz/common` crate,
+  whose tests check the seeds, replay the inputs in `fuzz/regressions` and run a short mutation
+  loop on stable. A new `Fuzz` CI job runs those tests, and on pull requests also runs each
+  target for five minutes on nightly.
+- [334](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/334): `FileSystem::statx()` and `AsyncFileSystem::async_statx()` serve `FUSE_STATX`
+  (protocol 7.39, Linux 6.6), which the kernel sends when `statx(2)` asks for the birth time.
+  Both default to `ENOSYS`, after which the kernel uses `GETATTR` for the rest of the connection.
+  `Vfs` passes them on, and answers with `getattr()` for the pseudo file system and for backends
+  without `statx()`. `PassthroughFs` serves them with the host `statx()` on Linux, and `OverlayFs`
+  forwards them to the layer that holds the file, like `getattr()`.
+- [335](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/335): `FileSystem::tmpfile()` serves `FUSE_TMPFILE` (protocol 7.37, Linux 6.1), which
+  the kernel sends for an `open(2)` with `O_TMPFILE`. It defaults to `ENOSYS`. The async server
+  calls `AsyncFileSystem::async_tmpfile()`, which defaults to `tmpfile()`. `Vfs` passes both on,
+  and `PassthroughFs` serves them with `openat(O_TMPFILE)` on Linux.
 - [304](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/304): Give FreeBSD a verification path. The Linux wire-format ABI
   body moves out of `fuse_abi_linux.rs` into a shared `fuse_abi_wire.rs`
   (each per-OS prelude re-exports the libc names the body uses), and a new
@@ -39,12 +76,12 @@
   wire protocol — bridging the libc spellings (`stat`/`preadv` instead of
   the glibc LFS-64 names, `u16` `mode_t`, `ENOATTR` for a missing xattr,
   a literal `UIO_MAXIOV`). `Vfs` advertises the Linux capability set there
-  (the negotiation clamps it to what the kernel offered), and a Cirrus CI
-  task — GitHub Actions has no FreeBSD runner — runs `make check-freebsd`,
-  so `fuse-backend-core` and `fuse-backend-vfs` build and pass their unit
-  tests on a real FreeBSD VM. The transport and the filesystem drivers
-  stay FreeBSD-unbuildable (`nix` 0.24 does not compile there), and nothing
-  here claims runtime behavior against a FreeBSD kernel yet.
+  (the negotiation clamps it to what the kernel offered), and a GitHub
+  Actions job runs `gmake check-freebsd`, so `fuse-backend-core` and
+  `fuse-backend-vfs` build and pass their unit tests on a real FreeBSD
+  VM. The transport and the filesystem drivers stay FreeBSD-unbuildable
+  (`nix` 0.24 does not compile there), and nothing here claims runtime
+  behavior against a FreeBSD kernel yet.
 
 - [303](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/303): Fill in the macOS twin of the passthrough driver, turning the
   PR #182 prototype (akitaSummer's macOS port) into a working mount on top of
@@ -196,8 +233,39 @@
   writes of opens that ask for it with zero-copy. It moves the data between the client's pages
   and the file with io_uring fixed-buffer operations. It needs buffer pools and CAP_SYS_ADMIN,
   and serves without it otherwise. `UringConfig` has a new field.
+- [313](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/313): `AsyncFileSystem` has async versions of 18 more handlers: `async_readlink()`,
+  `async_symlink()`, `async_mknod()`, `async_mkdir()`, `async_unlink()`, `async_rmdir()`,
+  `async_rename()`, `async_link()`, `async_statfs()`, `async_release()`, `async_setxattr()`,
+  `async_getxattr()`, `async_listxattr()`, `async_removexattr()`, `async_flush()`,
+  `async_access()`, `async_lseek()` and `async_copy_file_range()`. They default to the sync
+  handlers, and the async server serves their requests with them. `Vfs` passes all but
+  `async_lseek()` on to the mounted file systems, like its sync handlers do. The async server
+  now sends only INIT, DESTROY, NOTIFY_REPLY, locks, `ioctl`, `poll`, `bmap`, forgets and DAX
+  mappings to the sync handlers.
+- [313](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/313): With `enable_async_thread_pool()`, `PassthroughFs` also serves those 18 handlers,
+  `async_opendir()` and `async_releasedir()` on the blocking thread pool. Of its async handlers,
+  only READDIR and READDIRPLUS still run on the runtime thread. A MKDIR, MKNOD, SYMLINK, LINK or
+  OPENDIR that is dropped while a pool thread serves it gives back the lookup count or handle it
+  took.
+- [317](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/317): `UringWriter` implements the asynchronous `Writer` methods, so the async server can reply
+  through the FUSE-over-io_uring transport.
+- [317](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/317): `UringFuseServing::new_async()` serves FUSE-over-io_uring with the `AsyncFileSystem` handlers.
+  Each worker runs an async runtime and keeps up to one request per ring entry in flight, so
+  handlers that wait don't hold up the worker's other requests.
+  Its queues get `entries_per_queue` pool buffers, because a request keeps its buffer
+  while its handler waits. A worker lets its runtime park every 64 requests, so the timers and
+  tokio-uring IO that handlers wait for still run while requests keep coming.
+- [337](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/337): The passthrough test daemon takes `--serving sync|async|uring`, `--runtime
+  tokio|uring`, `--no-writeback` and `--kernel-passthrough`. CI also runs xfstests nightly with
+  `SyncFuseServing`, with `AsyncFuseServing` on tokio and on tokio-uring, with
+  `UringFuseServing`, without the writeback cache and with kernel passthrough.
 
 ### Changed
+- [330](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/330): `FileSystem::notify_reply()` takes the retrieved data and returns nothing, which
+  breaks file systems that implement it. `NotifyInvalEntryOut::padding` is now `flags`, as in the
+  kernel.
+- [339](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/339): `fuse-backend-core` no longer enables vm-memory's unused `backend-mmap` feature,
+  which doesn't build on FreeBSD. A crate that uses vm-memory's mmap types has to enable it itself.
 - [325](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/325): The `fuse-backend-fusedev` `uring` transport uses io-uring 0.6 instead of 0.5,
   and depends on it only on Linux.
 - [324](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/324): `fuse-backend-core` uses bitflags 2 instead of 1. The flag types (`FsOptions`,
@@ -205,6 +273,9 @@
   and methods, except that the safe `from_bits_retain()` replaces the unsafe
   `from_bits_unchecked()`. `Debug` now prints the type name, as in
   `FsOptions(ASYNC_READ | POSIX_LOCKS)`, and an empty set prints `FsOptions(0x0)`, not `(empty)`.
+- [341](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/341): The Linux and FreeBSD INIT reply advertises protocol 7.46
+  instead of 7.33. Neither kernel behaves differently above 7.33, and the
+  server answers the newer opcodes it doesn't handle with ENOSYS.
 - [294](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/294): `PassthroughFs` negotiates
   `FsOptions::DIRECT_IO_ALLOW_MMAP` under the `Never` and `Metadata` cache policies only when the
   new `Config::allow_mmap` opts in (default off), so shared mmaps keep failing with `ENODEV` there
@@ -221,6 +292,26 @@
   `&dyn AsyncFileReadWriteVolatile` instead of going through the `Arc` forwarding impl, which
   boxed one more future per READ and WRITE. Overrides of `async_write_from_at()` add `+ ?Sized`
   to `F`. A 4 KiB READ through `Server::async_handle_message()` takes 25-35 ns (3-5%) less.
+- Without the thread pool, `PassthroughFs::async_write()` writes with `pwritev()` on tokio-uring
+  too, as it does on tokio. ext4 and tmpfs don't take buffered writes that can't block, so
+  io_uring handed every write to an io-wq thread. 4 KiB random writes through `/dev/fuse` with
+  4 async workers went from 861k-906k to 1073k-1078k IOPS. A write that waits on dirty page
+  throttling now stalls the worker, as in the sync server. Zero-copy writes over io_uring don't
+  change, and still pay for the io-wq thread on ext4 and tmpfs. For this,
+  `async_file::File::borrow_fd_blocking()` borrows a descriptor whose IO never uses io_uring.
+- With the thread pool on the tokio runtime, `PassthroughFs::async_write()` first tries
+  `pwritev2(RWF_NOWAIT)` on the runtime thread, like `async_read()` does with `preadv2()`, and
+  hands only a write that would block to the pool. On XFS that saves the copy and the pool
+  thread for most writes: 4 KiB random writes through `/dev/fuse` with 4 async workers went
+  from 2.34M to 2.48M IOPS, and the daemon used 12% less CPU time on them and 16% less on
+  1 MiB sequential writes. A handle whose file rejects non-blocking writes, on ext4 or tmpfs,
+  stops trying after the first.
+- `PassthroughFs::async_read()` stops trying `preadv2(RWF_NOWAIT)` on a handle once its file
+  rejects the flag with `EOPNOTSUPP`, as files on tmpfs, overlayfs and FUSE do. Without the
+  thread pool, it then reads them with `preadv()` on the runtime thread, also on tokio-uring,
+  where io_uring handed each such read to an io-wq thread. 4 KiB random reads through
+  `/dev/fuse` from tmpfs with 4 async workers went from 194k-196k to 314k IOPS. A read that
+  misses the cache of overlayfs or FUSE now stalls the worker, as in the sync server.
 - Bump the declared minimum supported Rust version (MSRV) from 1.80 to 1.86.
   Trait-object upcasting (stabilized in Rust 1.86) is required by the default
   `AsyncFileSystem` read/write handlers and by the passthrough O_DIRECT relay,
@@ -266,6 +357,15 @@
   that crate's `async-io` too, or its writers fail asynchronous replies with
   `EINVAL`.
 - [281](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/281): `FuseUringEntInOut::padding` is now `offset`, and `FuseUringCmdReq` has a new `bufpool` field.
+- [316](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/316): `UringFuseServing` spreads the ring entries of every kernel queue over its workers, instead of
+  giving each worker whole queues, and the workers register them in rounds, so that requests that
+  arrive together reach different workers. With the default worker per CPU, 1 MiB reads from 8 CPUs
+  got 2.5 times faster. With 8 workers, writes through the writeback cache got 18 to 27% faster,
+  and reads from 8 CPUs whose queues each had a worker of their own got 11 to 17% slower.
+  `UringConfig::workers` can exceed the number of queues, up to `entries_per_queue` times that,
+  and an `entries_per_queue` of 0 counts as 1.
+- [317](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/317): A `UringFuseServing` ring entry without a buffer pool allocates about a third of the memory it
+  used to. It kept two scratch regions the size of its payload area, but used 168 bytes of one.
 - [254](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/254): `fuse-backend-rs` is now a thin facade re-exporting the sub-crates. Every
   historical `fuse_backend_rs::{abi, api, buffer, common, transport, passthrough,
   overlayfs}` import path and cargo feature name (`fusedev`, `virtiofs`,
@@ -302,6 +402,13 @@
   and no code in the workspace relied on it.
 
 ### Fixed
+- [NNN](link): A `FuseDevTask` that keeps finding requests lets its runtime run. On tokio,
+  `AsyncFd::ready()` takes none of the task's budget, and the read of a readable fuse fd doesn't
+  wait, so a task that kept finding requests never returned to its runtime. The timers, IO and
+  other tasks there waited until the clients paused, and so did the `AsyncFuseServing` handlers
+  that waited for a timer or for a task they spawned. After 64 requests read in a row without
+  waiting, the task now waits for the new `fuse_backend_core::async_runtime::park()`, which yields
+  on tokio and waits for the runtime to park on tokio-uring.
 - [376](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/376): `Vfs` answers the lookups of "." and ".." that the kernel sends with
   `FsOptions::EXPORT_SUPPORT` with the node ids it already has. The root of a file system mounted
   at "/" comes back as `ROOT_ID` with generation 0 instead of under a second node id, and ".." of
@@ -317,19 +424,30 @@
   io_uring worker replaced the reply with `EIO`, and a virtio-fs device may never return the
   descriptor. FORGET, BATCH_FORGET, INTERRUPT and NOTIFY_REPLY get no reply, now also when they
   are oversized.
-- [329](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/329): The servers no longer reply to NOTIFY_REPLY when `FileSystem::notify_reply()`
-  fails, which the default implementation does. The kernel takes no reply to NOTIFY_REPLY, and
-  sends it under the unique number that the server picked for NOTIFY_RETRIEVE, so the reply
-  could end another request. `handle_message()` returns the error instead.
+- [329](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/329): The servers no longer reply to NOTIFY_REPLY. The kernel takes no reply to it, and
+  sends it under the unique number that the server picked for NOTIFY_RETRIEVE, so a reply could
+  end another request.
 - [NNN](link): With `allow_direct_io` off, a create with O_DIRECT no longer opens the new host
   file with O_DIRECT, which made buffered IO on it fail with EINVAL. `PassthroughFs::create()`
   now builds the host open flags with the same helper as `open_inode()`.
+- [385](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/385): tokio-uring doesn't cancel an IO whose future is dropped, so the kernel went on
+  reading or writing buffers that their owner had freed or reused. `FuseDevTask` now reads
+  requests into buffers that the read owns, with the new `async_file::File::async_read_owned_at()`,
+  and runs each request in the new `async_file::TrackedRequest`. When `poll_handler()` is
+  dropped, for example in a `select!` on shutdown, it leaks the requests with IO into their
+  buffers in flight, and it also leaks a request that completes with such IO in flight.
+  `FuseDevTask::leaked_requests()` counts them. Any other drop of an io_uring IO on a borrowed
+  buffer through `async_file::File` now aborts the process, for example when a handler gives up
+  on its own copy or panics while the copy is in flight.
 - [347](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/347): `Vfs` forwards COPY_FILE_RANGE to the mounted file system that holds both
   files, so a `PassthroughFs` behind a `Vfs` copies on the host. `Vfs` answered ENOSYS, on
   which the kernel stops sending COPY_FILE_RANGE on the connection and falls back to a
   splice copy. A copy between two mounts now gets EXDEV, and a backend's ENOSYS turns into
   EOPNOTSUPP. On both, Linux falls back for that call only. FreeBSD falls back only on
   ENOSYS, so there both stay ENOSYS. The pseudo fs directories answer EISDIR.
+- [321](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/321): A standalone `OverlayFs` negotiates `FsOptions::CREATE_SUPP_GROUP` like
+  `PassthroughFs`. Without it the kernel didn't send the daemon the caller's supplementary group,
+  so a create in a directory that only that group may write to failed with `EACCES`.
 - [303](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/303): The sync server answers a SETXATTR request it received in full
   but cannot decode — no NUL separator in the attribute name, or a value size
   that disagrees with the body — with `EINVAL` instead of dropping it. FUSE
@@ -397,6 +515,15 @@
   disabled answers `ENOSYS`).
 - [269](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/269): For a session mounted with `set_target_mntns()`,
   `FuseSession::umount()` unmounts in that mount namespace. It no longer follows a symlink at the mountpoint.
+- [338](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/338): On Linux 6.8+, `FuseSession::umount()` and `detach()` unmount a file system
+  whose connection was aborted through `/sys/fs/fuse/connections`, as a failing
+  `UringFuseServing` worker does, instead of leaving the dead mount behind. They check the
+  unique mount ID, so they also leave alone a file system mounted at the mountpoint after the
+  session's mount was unmounted from outside while in use.
+- [336](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/336): The async `PassthroughFs` handlers no longer fail buffered reads (EIO for the
+  reader) and writes (`EINVAL`) while an O_DIRECT request runs on the same handle. The O_DIRECT
+  request set O_DIRECT on the shared file description under the buffered IO. Now each kind
+  waits until the other has left the handle.
 
 ### Removed
 - [254](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/254): Drop the vestigial `vhost` and `virtio-bindings` dependencies that the

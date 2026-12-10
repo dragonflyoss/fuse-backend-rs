@@ -25,9 +25,13 @@
 //!
 //! The thread pool also serves READ and WRITE when their IO would block the
 //! runtime thread. These are the relayed READ and WRITE requests, and on the
-//! tokio runtime also READ cache misses and every WRITE. A pool thread runs
-//! the synchronous handler on its own copy of the data, see `read_on_pool()`
-//! and `write_on_pool()`.
+//! tokio runtime also READ cache misses and WRITE requests that would block.
+//! A pool thread runs the synchronous handler on its own copy of the data,
+//! see `read_on_pool()` and `write_on_pool()`. Without the thread pool, a
+//! WRITE is a `pwritev()` on the runtime thread with either runtime, except
+//! for zero-copy data, which the transport writes to the file, see
+//! `async_write()`. So is a READ of a file without `RWF_NOWAIT`, see
+//! `async_read()`.
 //!
 //! # Runtime requirement
 //!
@@ -35,9 +39,9 @@
 //! `Runtime` (`fuse_backend_core::async_runtime`). On Linux with io_uring,
 //! the default, that is a tokio-uring runtime, whose operations panic when
 //! polled outside its context. So on another executor, such as a plain tokio
-//! runtime, the first native WRITE or READ cache miss panics. Serve the
-//! filesystem with a transport that drives this crate's `Runtime`, as
-//! `AsyncFuseServing` does, or choose the tokio runtime with
+//! runtime, the first READ cache miss, or WRITE with the thread pool,
+//! panics. Serve the filesystem with a transport that drives this crate's
+//! `Runtime`, as `AsyncFuseServing` does, or choose the tokio runtime with
 //! `async_runtime::set_runtime_type()` or `FUSE_BACKEND_RS_ASYNC_RUNTIME=tokio`.
 //! Its `preadv`/`pwritev` calls work in any runtime context, but block the
 //! runtime thread on cache misses unless the thread pool is enabled.
@@ -45,22 +49,96 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicIsize, AtomicUsize};
 
 use async_trait::async_trait;
 
 use super::*;
 use fuse_backend_core::abi::fuse_abi::{
-    stat64, CreateIn, Opcode, OpenOptions, SetattrValid, WRITE_KILL_PRIV,
+    stat64, CreateIn, Opcode, OpenOptions, SetattrValid, Statx, WRITE_KILL_PRIV,
 };
 use fuse_backend_core::api::filesystem::{
-    AsyncFileSystem, AsyncZeroCopyReader, AsyncZeroCopyWriter, Context, FileSystem, ZeroCopyReader,
-    ZeroCopyWriter,
+    AsyncFileSystem, AsyncZeroCopyReader, AsyncZeroCopyWriter, Context, FileSystem, GetxattrReply,
+    ListxattrReply, ZeroCopyReader, ZeroCopyWriter,
 };
 use fuse_backend_core::async_file::File as AsyncFile;
 use fuse_backend_core::async_runtime::{self, Runtime};
 use fuse_backend_core::buffer::pagesize;
 use fuse_backend_core::file_buf::FileVolatileSlice;
 use fuse_backend_core::file_traits::{AsyncFileReadWriteVolatile, FileReadWriteVolatile};
+
+/// Keeps native asynchronous IO and O_DIRECT requests on a handle apart.
+///
+/// The native path releases the O_DIRECT flag guard of `ensure_file_flags()`
+/// before its IO runs, and io_uring only submits the IO when the runtime
+/// parks. An O_DIRECT request served on the same handle in the meantime, on
+/// this worker or another one, sets O_DIRECT on the shared file description,
+/// and the native IO then fails with `EINVAL` on its unaligned transport
+/// buffer. So both kinds enter the gate before they touch the file, and wait
+/// until the requests of the other kind have left. The gate isn't fair:
+/// requests of one kind that keep overlapping on a handle delay a request of
+/// the other kind.
+#[derive(Default)]
+pub(crate) struct IoGate {
+    /// The number of native IOs in the gate if positive, of O_DIRECT
+    /// requests if negative.
+    state: AtomicIsize,
+    /// The number of requests waiting for `empty`. A request that leaves the
+    /// gate only notifies if there are any.
+    waiting: AtomicUsize,
+    empty: tokio::sync::Notify,
+}
+
+impl IoGate {
+    /// Wait until no request of the other kind is in the gate of `data`, and
+    /// enter it. The request stays in the gate until the guard is dropped.
+    async fn enter(data: &Arc<HandleData>, direct: bool) -> IoGateGuard {
+        let gate = &data.io_gate;
+        let step = if direct { -1 } else { 1 };
+        loop {
+            let state = gate.state.load(Ordering::SeqCst);
+            if state * step >= 0 {
+                if gate
+                    .state
+                    .compare_exchange(state, state + step, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return IoGateGuard {
+                        data: data.clone(),
+                        step,
+                    };
+                }
+                continue;
+            }
+            // Register for the wakeup and check again, so one sent in
+            // between isn't lost.
+            let mut empty = std::pin::pin!(gate.empty.notified());
+            empty.as_mut().enable();
+            gate.waiting.fetch_add(1, Ordering::SeqCst);
+            if gate.state.load(Ordering::SeqCst) * step < 0 {
+                empty.await;
+            }
+            gate.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A request in the `IoGate` of a handle.
+struct IoGateGuard {
+    data: Arc<HandleData>,
+    step: isize,
+}
+
+impl Drop for IoGateGuard {
+    fn drop(&mut self) {
+        let gate = &self.data.io_gate;
+        if gate.state.fetch_sub(self.step, Ordering::SeqCst) == self.step
+            && gate.waiting.load(Ordering::SeqCst) > 0
+        {
+            gate.empty.notify_waiters();
+        }
+    }
+}
 
 impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     /// Create a Passthrough file system instance shared between threads,
@@ -93,7 +171,8 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     /// execute in parallel on pool threads. Note that the offloading
     /// requires a file system from `new_shared()` or `into_shared()`.
     /// Other instances, even one wrapped in a plain `Arc::new()`, serve
-    /// their requests inline.
+    /// their requests inline. READDIR and READDIRPLUS always run inline,
+    /// because their handlers add each entry to the reply as they go.
     ///
     /// The blocking pool is a tokio runtime property configured when the
     /// runtime is created, this method only selects between the two modes
@@ -103,31 +182,36 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     /// requests that would otherwise block the runtime thread. These are the
     /// O_DIRECT and WRITE_KILL_PRIV requests, which they relay to the
     /// synchronous handlers, and on the tokio runtime also READ cache misses
-    /// and every WRITE. On a file system without `RWF_NOWAIT`, such as tmpfs,
-    /// overlayfs or FUSE, every READ counts as a cache miss. Pool threads
-    /// can't access the transport buffers, so the data takes one more copy.
-    /// With io_uring, cache misses and WRITE requests stay on native
-    /// asynchronous IO.
+    /// and WRITE requests that would block. On a file system without
+    /// `RWF_NOWAIT`, such as tmpfs, overlayfs or FUSE, every READ counts as a
+    /// cache miss, and on ext4 or tmpfs every WRITE counts as one that would
+    /// block. Pool threads can't access the transport buffers, so the data
+    /// takes one more copy. With io_uring, cache misses and WRITE requests
+    /// stay on native asynchronous IO.
     ///
     /// If a request future is dropped, for example for a takeover, a request
     /// that no pool thread has started yet doesn't run. One that already runs
     /// completes, and the kernel may send it again after the takeover. So a
-    /// WRITE to a file opened with `O_APPEND` can land twice. To avoid that,
-    /// stop the serving task through its state flag, which answers the
-    /// requests in flight before it returns.
+    /// WRITE to a file opened with `O_APPEND` can land twice, and a MKDIR,
+    /// UNLINK or RENAME can run again and fail with EEXIST or ENOENT. To
+    /// avoid that, stop the serving task through its state flag, which
+    /// answers the requests in flight before it returns.
     pub fn enable_async_thread_pool(&self, enable: bool) {
         self.async_thread_pool_enabled
             .store(enable, Ordering::Relaxed);
     }
 
     /// Create an asynchronous file object for the file referenced by a
-    /// handle, to serve READ/WRITE requests with native asynchronous IO.
+    /// handle, to serve READ/WRITE requests.
     ///
     /// The fd of the handle is borrowed for the duration of the IO: the
     /// asynchronous file object holds a reference to the handle data, which
     /// keeps the descriptor valid until the request completes, even if the
     /// handle is released in the meantime. This avoids the `dup()`/`close()`
     /// syscall pair of owning an independent descriptor per request.
+    ///
+    /// With `blocking`, the file object does its IO with blocking syscalls
+    /// on the calling thread, even on tokio-uring.
     // The asynchronous IO engine (io_uring) is bound to the thread polling
     // it, so asynchronous file objects are neither `Send` nor `Sync`; they
     // are only used within the single-threaded async runtime context.
@@ -136,17 +220,22 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
         &self,
         data: &Arc<HandleData>,
         flags: u32,
+        blocking: bool,
     ) -> io::Result<Arc<dyn AsyncFileReadWriteVolatile>> {
         let fd = data.borrow_fd().as_raw_fd();
         // Reconcile the O_DIRECT flag of the shared file description before
         // the request is served with native asynchronous IO. The guard is
         // dropped right away instead of being held over the IO like the
-        // synchronous handlers do: the zero-copy future must stay `Send`,
-        // and the asynchronous engines submit with the flags in effect at
-        // submission time.
+        // synchronous handlers do, because the zero-copy future must stay
+        // `Send`. The caller's `IoGate` keeps O_DIRECT off until the IO is
+        // done.
         drop(self.ensure_file_flags(data, &data.borrow_fd(), flags)?);
 
-        Ok(Arc::new(AsyncFile::borrow_fd(fd, data.clone())))
+        Ok(Arc::new(if blocking {
+            AsyncFile::borrow_fd_blocking(fd, data.clone())
+        } else {
+            AsyncFile::borrow_fd(fd, data.clone())
+        }))
     }
 
     /// The shared file system to offload blocking handlers to, if the thread
@@ -175,7 +264,9 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     /// handed to the native asynchronous path by the caller. Kernels or
     /// filesystems without `RWF_NOWAIT` support (`EINVAL`/`ENOSYS`/
     /// `EOPNOTSUPP`) degrade the same way, so the fast path never breaks
-    /// correctness, it can only fail to engage.
+    /// correctness, it can only fail to engage. A file that fails with
+    /// `EOPNOTSUPP`, on tmpfs, overlayfs or FUSE, fails every time, so after
+    /// the first the handle skips the attempt.
     fn read_nowait(
         &self,
         data: &Arc<HandleData>,
@@ -184,6 +275,9 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
         mut offset: u64,
         flags: u32,
     ) -> io::Result<(usize, bool)> {
+        if data.no_nowait_read.load(Ordering::Relaxed) {
+            return Ok((0, count > 0));
+        }
         let fd = data.borrow_fd();
 
         // Hold the guard over the inline reads, like the synchronous handler
@@ -200,22 +294,42 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
                     served += n;
                     offset += n as u64;
                 }
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::EAGAIN)
-                            | Some(libc::EINVAL)
-                            | Some(libc::ENOSYS)
-                            | Some(libc::EOPNOTSUPP)
-                    ) =>
-                {
-                    return Ok((served, true));
-                }
+                Err(e) if nowait_fallback(&e, &data.no_nowait_read) => return Ok((served, true)),
                 Err(e) => return Err(e),
             }
         }
 
         Ok((served, false))
+    }
+
+    /// Try to serve a buffered WRITE request inline with `pwritev2(RWF_NOWAIT)`,
+    /// like `read_nowait()` does for READ, before the tokio runtime hands it
+    /// to the thread pool. On tokio-uring, io_uring makes the same attempt
+    /// itself.
+    ///
+    /// Returns the number of bytes it wrote, and the pool writes the rest.
+    /// XFS and btrfs take most writes this way, and fail with `EAGAIN` the
+    /// ones that would wait, for example for a timestamp update or dirty page
+    /// throttling. ext4 and tmpfs fail every one with `EOPNOTSUPP`, so after
+    /// the first the handle skips the attempt.
+    fn write_nowait(
+        &self,
+        data: &Arc<HandleData>,
+        r: &mut (dyn AsyncZeroCopyReader + Send),
+        count: usize,
+        offset: u64,
+        flags: u32,
+    ) -> io::Result<usize> {
+        if data.no_nowait_write.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let fd = data.borrow_fd();
+        // Hold the guard over the write, like `read_nowait()`.
+        let _flags_guard = self.ensure_file_flags(data, &fd, flags)?;
+        match r.read_to(&mut NowaitFile { fd }, count, offset) {
+            Err(e) if nowait_fallback(&e, &data.no_nowait_write) => Ok(0),
+            res => res,
+        }
     }
 }
 
@@ -310,13 +424,13 @@ impl<S: BitmapSlice + Send + Sync + 'static> PassthroughFs<S> {
     /// the pool thread never accesses the transport buffer behind `r`, which
     /// the request owns, see `read_on_pool()`. If this future is dropped
     /// before a pool thread starts the WRITE, it doesn't run, and one that
-    /// already runs finishes, see `run_on_pool()`.
+    /// already runs finishes, see `run_on_pool()`. `data` keeps the file
+    /// descriptor open until the write returns.
     #[allow(clippy::too_many_arguments)]
     async fn write_on_pool(
         fs: Arc<Self>,
         ctx: &Context,
-        inode: Inode,
-        handle: Handle,
+        data: Arc<HandleData>,
         r: &mut (dyn AsyncZeroCopyReader + Send),
         size: u32,
         offset: u64,
@@ -326,7 +440,6 @@ impl<S: BitmapSlice + Send + Sync + 'static> PassthroughFs<S> {
         let mut buf = PoolBuf::new(size as usize)?;
         r.read_to(&mut PayloadSink(&mut buf), size as usize, 0)?;
         Self::run_on_pool(fs, ctx, move |fs, _ctx| {
-            let data = fs.get_data(handle, inode, libc::O_RDWR)?;
             fs.do_write(&data, &mut buf, size, offset, flags, fuse_flags, true)
         })
         .await
@@ -407,73 +520,74 @@ impl<F: Future> Future for SendZeroCopyFuture<F> {
     }
 }
 
-/// A read-only view of a handle's fd that serves positioned reads with
-/// `preadv2()` and the `RWF_NOWAIT` flag.
+/// A view of a handle's fd that serves positioned reads and writes with
+/// `preadv2()` and `pwritev2()` and the `RWF_NOWAIT` flag.
 ///
-/// `RWF_NOWAIT` copies whatever the page cache already holds and fails with
-/// `EAGAIN` as soon as the read would have to wait for IO, so an inline read
-/// through this adapter never blocks the runtime thread. Only the positioned
-/// read side of [`FileReadWriteVolatile`] is implemented; the write side is
-/// out of scope for the READ fast path and always fails with `EINVAL`.
+/// With `RWF_NOWAIT`, a read copies what the page cache holds and a write
+/// goes to the page cache, and both fail with `EAGAIN` as soon as they would
+/// have to wait, so IO through this adapter never blocks the runtime thread.
+/// The unpositioned methods of [`FileReadWriteVolatile`] always fail with
+/// `EINVAL`.
 struct NowaitFile<'a> {
     fd: BorrowedFd<'a>,
 }
 
-impl FileReadWriteVolatile for NowaitFile<'_> {
-    fn read_volatile(&mut self, _slice: FileVolatileSlice) -> io::Result<usize> {
-        Err(io::Error::from_raw_os_error(libc::EINVAL))
+/// Whether IO that failed with `RWF_NOWAIT` can go on with IO that may block,
+/// because it would have blocked or the file or kernel doesn't take the flag.
+/// Sets `unsupported` if the file rejects the flag with `EOPNOTSUPP`.
+fn nowait_fallback(e: &io::Error, unsupported: &AtomicBool) -> bool {
+    match e.raw_os_error() {
+        Some(libc::EOPNOTSUPP) => {
+            unsupported.store(true, Ordering::Relaxed);
+            true
+        }
+        Some(libc::EAGAIN | libc::EINVAL | libc::ENOSYS) => true,
+        _ => false,
     }
+}
 
-    fn write_volatile(&mut self, _slice: FileVolatileSlice) -> io::Result<usize> {
-        Err(io::Error::from_raw_os_error(libc::EINVAL))
+/// The result of a WRITE that wrote `served` bytes inline and then `rest`.
+/// If the rest fails after an inline write, this reports the short write, as
+/// `pwritev()` would, because those bytes are in the file.
+fn after_inline(served: usize, rest: io::Result<usize>) -> io::Result<usize> {
+    match rest {
+        Ok(n) => Ok(served + n),
+        Err(_) if served > 0 => Ok(served),
+        Err(e) => Err(e),
     }
+}
 
-    fn read_at_volatile(&mut self, slice: FileVolatileSlice, offset: u64) -> io::Result<usize> {
-        let iov = libc::iovec {
-            iov_base: slice.as_ptr() as *mut libc::c_void,
-            iov_len: slice.len(),
-        };
+/// The signature that `preadv2()` and `pwritev2()` share.
+type IoFn = unsafe extern "C" fn(
+    libc::c_int,
+    *const libc::iovec,
+    libc::c_int,
+    libc::off_t,
+    libc::c_int,
+) -> libc::ssize_t;
 
-        // Safe: the iovec points into `slice`, which the caller guarantees to
-        // be valid for the duration of the call, and the kernel only writes
-        // within its bounds.
-        let ret = unsafe {
-            libc::preadv2(
-                self.fd.as_raw_fd(),
-                &iov,
-                1,
-                offset as libc::off_t,
-                libc::RWF_NOWAIT,
-            )
+impl NowaitFile<'_> {
+    /// `preadv2()` or `pwritev2()` with `RWF_NOWAIT` on `bufs`.
+    fn io(&self, bufs: &[FileVolatileSlice], offset: u64, op: IoFn) -> io::Result<usize> {
+        let iovec = |s: &FileVolatileSlice| libc::iovec {
+            iov_base: s.as_ptr() as *mut libc::c_void,
+            iov_len: s.len(),
         };
-        if ret >= 0 {
-            Ok(ret as usize)
+        // A single buffer, the common case, needs no allocation.
+        let one;
+        let many: Vec<libc::iovec>;
+        let iovecs: &[libc::iovec] = if let [slice] = bufs {
+            one = [iovec(slice)];
+            &one
         } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    fn read_vectored_at_volatile(
-        &mut self,
-        bufs: &[FileVolatileSlice],
-        offset: u64,
-    ) -> io::Result<usize> {
-        if bufs.len() == 1 {
-            return self.read_at_volatile(bufs[0], offset);
-        }
-
-        let iovecs: Vec<libc::iovec> = bufs
-            .iter()
-            .map(|s| libc::iovec {
-                iov_base: s.as_ptr() as *mut libc::c_void,
-                iov_len: s.len(),
-            })
-            .collect();
-
+            many = bufs.iter().map(iovec).collect();
+            &many
+        };
         // Safe: the iovecs point into `bufs`, which the caller guarantees to
-        // be valid for the duration of the call.
+        // be valid for the duration of the call, and the kernel only accesses
+        // memory within their bounds.
         let ret = unsafe {
-            libc::preadv2(
+            op(
                 self.fd.as_raw_fd(),
                 iovecs.as_ptr(),
                 iovecs.len() as libc::c_int,
@@ -487,9 +601,39 @@ impl FileReadWriteVolatile for NowaitFile<'_> {
             Err(io::Error::last_os_error())
         }
     }
+}
 
-    fn write_at_volatile(&mut self, _slice: FileVolatileSlice, _offset: u64) -> io::Result<usize> {
+impl FileReadWriteVolatile for NowaitFile<'_> {
+    fn read_volatile(&mut self, _slice: FileVolatileSlice) -> io::Result<usize> {
         Err(io::Error::from_raw_os_error(libc::EINVAL))
+    }
+
+    fn write_volatile(&mut self, _slice: FileVolatileSlice) -> io::Result<usize> {
+        Err(io::Error::from_raw_os_error(libc::EINVAL))
+    }
+
+    fn read_at_volatile(&mut self, slice: FileVolatileSlice, offset: u64) -> io::Result<usize> {
+        self.io(&[slice], offset, libc::preadv2)
+    }
+
+    fn read_vectored_at_volatile(
+        &mut self,
+        bufs: &[FileVolatileSlice],
+        offset: u64,
+    ) -> io::Result<usize> {
+        self.io(bufs, offset, libc::preadv2)
+    }
+
+    fn write_at_volatile(&mut self, slice: FileVolatileSlice, offset: u64) -> io::Result<usize> {
+        self.io(&[slice], offset, libc::pwritev2)
+    }
+
+    fn write_vectored_at_volatile(
+        &mut self,
+        bufs: &[FileVolatileSlice],
+        offset: u64,
+    ) -> io::Result<usize> {
+        self.io(bufs, offset, libc::pwritev2)
     }
 }
 
@@ -736,9 +880,29 @@ fn undo_open<S: BitmapSlice + Send + Sync>(
     }
 }
 
-/// Drop the lookup count that `lookup()` or `create()` took.
-fn undo_lookup<S: BitmapSlice + Send + Sync>(fs: &PassthroughFs<S>, inode: Inode) {
-    fs.forget(&Context::default(), inode, 1);
+/// Drop the lookup count that a handler took for `entry`.
+fn undo_lookup<S: BitmapSlice + Send + Sync>(fs: &PassthroughFs<S>, entry: Entry) {
+    fs.forget(&Context::default(), entry.inode, 1);
+}
+
+/// Release the handle and drop the lookup count that `create()` or `tmpfile()` returned.
+fn undo_create<S: BitmapSlice + Send + Sync>(
+    fs: &PassthroughFs<S>,
+    (entry, handle, _, _): (Entry, Option<Handle>, OpenOptions, Option<u32>),
+) {
+    undo_open(fs, entry.inode, handle);
+    undo_lookup(fs, entry);
+}
+
+/// Release a handle that `opendir()` returned.
+fn undo_opendir<S: BitmapSlice + Send + Sync>(
+    fs: &PassthroughFs<S>,
+    inode: Inode,
+    handle: Option<Handle>,
+) {
+    if let Some(handle) = handle {
+        let _ = fs.releasedir(&Context::default(), inode, 0, handle);
+    }
 }
 
 impl<S: BitmapSlice + Send + Sync + 'static> BackendFileSystem for PassthroughFs<S> {
@@ -766,7 +930,7 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
             [let name = name.to_owned();],
             self.lookup(ctx, parent, name),
             move |fs: &Self, ctx: Context| fs.lookup(&ctx, parent, &name),
-            undo: |fs: &Self, entry: Entry| undo_lookup(fs, entry.inode)
+            undo: undo_lookup
         )
     }
 
@@ -782,6 +946,23 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
             [],
             self.getattr(ctx, inode, handle),
             move |fs: Arc<Self>, ctx: Context| fs.getattr(&ctx, inode, handle)
+        )
+    }
+
+    async fn async_statx(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        handle: Option<<Self as FileSystem>::Handle>,
+        flags: u32,
+        mask: u32,
+    ) -> io::Result<(Statx, Duration)> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.statx(ctx, inode, handle, flags, mask),
+            move |fs: Arc<Self>, ctx: Context| fs.statx(&ctx, inode, handle, flags, mask)
         )
     }
 
@@ -841,10 +1022,28 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
             [let name = name.to_owned();],
             self.create(ctx, parent, name, args),
             move |fs: &Self, ctx: Context| fs.create(&ctx, parent, &name, args),
-            undo: |fs: &Self, (entry, handle, _, _): (Entry, _, _, _)| {
-                undo_open(fs, entry.inode, handle);
-                undo_lookup(fs, entry.inode);
-            }
+            undo: undo_create
+        )
+    }
+
+    async fn async_tmpfile(
+        &self,
+        ctx: &Context,
+        parent: <Self as FileSystem>::Inode,
+        args: CreateIn,
+    ) -> io::Result<(
+        Entry,
+        Option<<Self as FileSystem>::Handle>,
+        OpenOptions,
+        Option<u32>,
+    )> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.tmpfile(ctx, parent, args),
+            move |fs: &Self, ctx: Context| fs.tmpfile(&ctx, parent, args),
+            undo: undo_create
         )
     }
 
@@ -873,6 +1072,7 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
         // `read_on_pool()`, and otherwise the runtime thread.
         let data = self.get_data(handle, inode, libc::O_RDONLY)?;
         if flags & (os_compat::O_DIRECT as u32) != 0 {
+            let _gate = IoGate::enter(&data, true).await;
             return match self.pool_fs() {
                 Some(fs) => Self::read_on_pool(fs, ctx, data, w, size, offset, flags).await,
                 None => self.do_read(&data, w, size, offset, flags, false),
@@ -881,7 +1081,8 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
 
         // Buffered requests first try an inline non-blocking read: the
         // page cache serves them without a round trip through the
-        // asynchronous IO engine.
+        // asynchronous IO engine. It holds the O_DIRECT flag guard like the
+        // pool path below, so neither needs the `IoGate`.
         let (served, miss) = self.read_nowait(&data, w, size as usize, offset, flags)?;
         if !miss {
             return Ok(served);
@@ -890,8 +1091,9 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
         // On a cache miss on the tokio runtime, whose file IO would block the
         // runtime thread, serve the remainder on the thread pool if it's
         // enabled. It continues where the inline attempt stopped.
+        let pool = self.pool_fs();
         if async_runtime::runtime_type().file_io_blocks() {
-            if let Some(fs) = self.pool_fs() {
+            if let Some(fs) = pool {
                 let n = Self::read_on_pool(
                     fs,
                     ctx,
@@ -909,7 +1111,14 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
         // Cache miss: serve the remainder with native asynchronous IO,
         // continuing at the writer's position and the file offset where
         // the inline attempt stopped.
-        let file = self.async_file_from_data(&data, flags)?;
+        //
+        // io_uring would hand every read of a file without `RWF_NOWAIT` to an
+        // io-wq thread, so without the pool read it with `preadv()` on the
+        // runtime thread instead, like `async_write()` does. A cache miss on
+        // overlayfs or FUSE then stalls the worker.
+        let blocking = pool.is_none() && data.no_nowait_read.load(Ordering::Relaxed);
+        let _gate = IoGate::enter(&data, false).await;
+        let file = self.async_file_from_data(&data, flags, blocking)?;
         let n = SendZeroCopyFuture(w.async_write_from(
             file,
             size as usize - served,
@@ -928,8 +1137,8 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
         r: &mut (dyn AsyncZeroCopyReader + Send),
         size: u32,
         offset: u64,
-        lock_owner: Option<u64>,
-        delayed_write: bool,
+        _lock_owner: Option<u64>,
+        _delayed_write: bool,
         flags: u32,
         fuse_flags: u32,
     ) -> io::Result<usize> {
@@ -943,50 +1152,68 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
         // issued while this future is suspended could run with the capability
         // already dropped and lose the setgid bit it must preserve.
         // With the thread pool enabled, a pool thread serves these relayed
-        // requests, and on the tokio runtime every WRITE, with `do_write()`
-        // from its page-aligned buffer, which needs no bounce buffer, see
-        // `write_on_pool()`. `do_write()` drops and restores CAP_FSETID on
-        // the pool thread, with no `.await` in between.
-        let relay = flags & (os_compat::O_DIRECT as u32) != 0
+        // requests, and on the tokio runtime every WRITE that would block,
+        // with `do_write()` from its page-aligned buffer, which needs no
+        // bounce buffer, see `write_on_pool()`. `do_write()` drops and
+        // restores CAP_FSETID on the pool thread, with no `.await` in between.
+        let direct = flags & (os_compat::O_DIRECT as u32) != 0;
+        let relay = direct
             || (self.killpriv_v2.load(Ordering::Relaxed) && fuse_flags & WRITE_KILL_PRIV != 0);
-        if relay || async_runtime::runtime_type().file_io_blocks() {
-            if let Some(fs) = self.pool_fs() {
-                return Self::write_on_pool(
-                    fs, ctx, inode, handle, r, size, offset, flags, fuse_flags,
-                )
-                .await;
-            }
-        }
-        if relay {
-            return self.write(
-                ctx,
-                inode,
-                handle,
-                r,
-                size,
-                offset,
-                lock_owner,
-                delayed_write,
-                flags,
-                fuse_flags,
-            );
-        }
-
         let data = self.get_data(handle, inode, libc::O_RDWR)?;
+        // With no_open every request opens a file of its own, which needs no gate.
+        let _gate = if direct && !self.no_open.load(Ordering::Relaxed) {
+            Some(IoGate::enter(&data, true).await)
+        } else {
+            None
+        };
+        let pool = self.pool_fs();
+        if relay {
+            return match pool {
+                Some(fs) => {
+                    Self::write_on_pool(fs, ctx, data, r, size, offset, flags, fuse_flags).await
+                }
+                None => self.do_write(&data, r, size, offset, flags, fuse_flags, false),
+            };
+        }
 
         if self.seal_size.load(Ordering::Relaxed) {
             let st = fsops::stat_fd(data.get_file(), None)?;
             self.seal_size_check(Opcode::Write, st.st_size as u64, offset, size as u64, 0)?;
         }
 
+        // On the tokio runtime with the pool, first try a non-blocking write
+        // on this thread. If the page cache takes it, it needs no copy and no
+        // pool thread. The pool writes the rest.
+        if async_runtime::runtime_type().file_io_blocks() {
+            if let Some(fs) = pool {
+                let served = self.write_nowait(&data, r, size as usize, offset, flags)?;
+                if served == size as usize {
+                    return Ok(served);
+                }
+                let (size, offset) = (size - served as u32, offset + served as u64);
+                let res =
+                    Self::write_on_pool(fs, ctx, data, r, size, offset, flags, fuse_flags).await;
+                return after_inline(served, res);
+            }
+        }
+
         // Borrow the fd of the handle for the duration of the write: the
         // asynchronous file object holds a reference to the handle data,
         // which keeps the descriptor valid until the request completes,
         // avoiding the `dup()`/`close()` syscall pair per request.
-        let file = self.async_file_from_data(&data, flags)?;
+        //
+        // Without the pool, write with `pwritev()` on the runtime thread, as
+        // the tokio runtime does. ext4 and tmpfs don't take buffered writes
+        // that can't block, so io_uring would hand each one to an io-wq
+        // thread, which costs more than a write that the page cache absorbs.
+        // XFS and btrfs take them, so there io_uring hands off only the writes
+        // that would block, and those now stall the worker instead. Zero-copy
+        // data still goes through the transport's ring.
+        let _gate = IoGate::enter(&data, false).await;
+        let file = self.async_file_from_data(&data, flags, pool.is_none())?;
 
-        // Serve the request with native asynchronous IO: the transport
-        // transfers the data directly between its buffer and the file.
+        // The transport transfers the data directly between its buffer and
+        // the file.
         SendZeroCopyFuture(r.async_read_to(file, size as usize, offset)).await
     }
 
@@ -1025,6 +1252,38 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
         )
     }
 
+    async fn async_opendir(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        flags: u32,
+    ) -> io::Result<(Option<<Self as FileSystem>::Handle>, OpenOptions)> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.opendir(ctx, inode, flags),
+            move |fs: &Self, ctx: Context| fs.opendir(&ctx, inode, flags),
+            undo: move |fs: &Self, (handle, _)| undo_opendir(fs, inode, handle)
+        )
+    }
+
+    async fn async_releasedir(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        flags: u32,
+        handle: <Self as FileSystem>::Handle,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.releasedir(ctx, inode, flags, handle),
+            move |fs: Arc<Self>, ctx: Context| fs.releasedir(&ctx, inode, flags, handle)
+        )
+    }
+
     async fn async_fsyncdir(
         &self,
         ctx: &Context,
@@ -1038,6 +1297,317 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
             [],
             self.fsyncdir(ctx, inode, datasync, handle),
             move |fs: Arc<Self>, ctx: Context| fs.fsyncdir(&ctx, inode, datasync, handle)
+        )
+    }
+
+    async fn async_readlink(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+    ) -> io::Result<Vec<u8>> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.readlink(ctx, inode),
+            move |fs: Arc<Self>, ctx: Context| fs.readlink(&ctx, inode)
+        )
+    }
+
+    async fn async_symlink(
+        &self,
+        ctx: &Context,
+        linkname: &CStr,
+        parent: <Self as FileSystem>::Inode,
+        name: &CStr,
+    ) -> io::Result<Entry> {
+        async_relay!(
+            self,
+            ctx,
+            [let linkname = linkname.to_owned(); let name = name.to_owned();],
+            self.symlink(ctx, linkname, parent, name),
+            move |fs: &Self, ctx: Context| fs.symlink(&ctx, &linkname, parent, &name),
+            undo: undo_lookup
+        )
+    }
+
+    async fn async_mknod(
+        &self,
+        ctx: &Context,
+        parent: <Self as FileSystem>::Inode,
+        name: &CStr,
+        mode: u32,
+        rdev: u32,
+        umask: u32,
+    ) -> io::Result<Entry> {
+        async_relay!(
+            self,
+            ctx,
+            [let name = name.to_owned();],
+            self.mknod(ctx, parent, name, mode, rdev, umask),
+            move |fs: &Self, ctx: Context| fs.mknod(&ctx, parent, &name, mode, rdev, umask),
+            undo: undo_lookup
+        )
+    }
+
+    async fn async_mkdir(
+        &self,
+        ctx: &Context,
+        parent: <Self as FileSystem>::Inode,
+        name: &CStr,
+        mode: u32,
+        umask: u32,
+    ) -> io::Result<Entry> {
+        async_relay!(
+            self,
+            ctx,
+            [let name = name.to_owned();],
+            self.mkdir(ctx, parent, name, mode, umask),
+            move |fs: &Self, ctx: Context| fs.mkdir(&ctx, parent, &name, mode, umask),
+            undo: undo_lookup
+        )
+    }
+
+    async fn async_unlink(
+        &self,
+        ctx: &Context,
+        parent: <Self as FileSystem>::Inode,
+        name: &CStr,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [let name = name.to_owned();],
+            self.unlink(ctx, parent, name),
+            move |fs: Arc<Self>, ctx: Context| fs.unlink(&ctx, parent, &name)
+        )
+    }
+
+    async fn async_rmdir(
+        &self,
+        ctx: &Context,
+        parent: <Self as FileSystem>::Inode,
+        name: &CStr,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [let name = name.to_owned();],
+            self.rmdir(ctx, parent, name),
+            move |fs: Arc<Self>, ctx: Context| fs.rmdir(&ctx, parent, &name)
+        )
+    }
+
+    async fn async_rename(
+        &self,
+        ctx: &Context,
+        olddir: <Self as FileSystem>::Inode,
+        oldname: &CStr,
+        newdir: <Self as FileSystem>::Inode,
+        newname: &CStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [let oldname = oldname.to_owned(); let newname = newname.to_owned();],
+            self.rename(ctx, olddir, oldname, newdir, newname, flags),
+            move |fs: Arc<Self>, ctx: Context| fs
+                .rename(&ctx, olddir, &oldname, newdir, &newname, flags)
+        )
+    }
+
+    async fn async_link(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        newparent: <Self as FileSystem>::Inode,
+        newname: &CStr,
+    ) -> io::Result<Entry> {
+        async_relay!(
+            self,
+            ctx,
+            [let newname = newname.to_owned();],
+            self.link(ctx, inode, newparent, newname),
+            move |fs: &Self, ctx: Context| fs.link(&ctx, inode, newparent, &newname),
+            undo: undo_lookup
+        )
+    }
+
+    async fn async_statfs(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+    ) -> io::Result<libc::statvfs64> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.statfs(ctx, inode),
+            move |fs: Arc<Self>, ctx: Context| fs.statfs(&ctx, inode)
+        )
+    }
+
+    async fn async_release(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        flags: u32,
+        handle: <Self as FileSystem>::Handle,
+        flush: bool,
+        flock_release: bool,
+        lock_owner: Option<u64>,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.release(ctx, inode, flags, handle, flush, flock_release, lock_owner),
+            move |fs: Arc<Self>, ctx: Context| fs.release(
+                &ctx,
+                inode,
+                flags,
+                handle,
+                flush,
+                flock_release,
+                lock_owner
+            )
+        )
+    }
+
+    async fn async_setxattr(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        name: &CStr,
+        value: &[u8],
+        flags: u32,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [let name = name.to_owned(); let value = value.to_vec();],
+            self.setxattr(ctx, inode, name, value, flags),
+            move |fs: Arc<Self>, ctx: Context| fs.setxattr(&ctx, inode, &name, &value, flags)
+        )
+    }
+
+    async fn async_getxattr(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        name: &CStr,
+        size: u32,
+    ) -> io::Result<GetxattrReply> {
+        async_relay!(
+            self,
+            ctx,
+            [let name = name.to_owned();],
+            self.getxattr(ctx, inode, name, size),
+            move |fs: Arc<Self>, ctx: Context| fs.getxattr(&ctx, inode, &name, size)
+        )
+    }
+
+    async fn async_listxattr(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        size: u32,
+    ) -> io::Result<ListxattrReply> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.listxattr(ctx, inode, size),
+            move |fs: Arc<Self>, ctx: Context| fs.listxattr(&ctx, inode, size)
+        )
+    }
+
+    async fn async_removexattr(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        name: &CStr,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [let name = name.to_owned();],
+            self.removexattr(ctx, inode, name),
+            move |fs: Arc<Self>, ctx: Context| fs.removexattr(&ctx, inode, &name)
+        )
+    }
+
+    async fn async_flush(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        handle: <Self as FileSystem>::Handle,
+        lock_owner: u64,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.flush(ctx, inode, handle, lock_owner),
+            move |fs: Arc<Self>, ctx: Context| fs.flush(&ctx, inode, handle, lock_owner)
+        )
+    }
+
+    async fn async_access(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        mask: u32,
+    ) -> io::Result<()> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.access(ctx, inode, mask),
+            move |fs: Arc<Self>, ctx: Context| fs.access(&ctx, inode, mask)
+        )
+    }
+
+    async fn async_lseek(
+        &self,
+        ctx: &Context,
+        inode: <Self as FileSystem>::Inode,
+        handle: <Self as FileSystem>::Handle,
+        offset: u64,
+        whence: u32,
+    ) -> io::Result<u64> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.lseek(ctx, inode, handle, offset, whence),
+            move |fs: Arc<Self>, ctx: Context| fs.lseek(&ctx, inode, handle, offset, whence)
+        )
+    }
+
+    async fn async_copy_file_range(
+        &self,
+        ctx: &Context,
+        inode_in: <Self as FileSystem>::Inode,
+        fh_in: <Self as FileSystem>::Handle,
+        offset_in: u64,
+        inode_out: <Self as FileSystem>::Inode,
+        fh_out: <Self as FileSystem>::Handle,
+        offset_out: u64,
+        len: u64,
+        flags: u64,
+    ) -> io::Result<u32> {
+        async_relay!(
+            self,
+            ctx,
+            [],
+            self.copy_file_range(
+                ctx, inode_in, fh_in, offset_in, inode_out, fh_out, offset_out, len, flags
+            ),
+            move |fs: Arc<Self>, ctx: Context| fs.copy_file_range(
+                &ctx, inode_in, fh_in, offset_in, inode_out, fh_out, offset_out, len, flags
+            )
         )
     }
 }
@@ -1199,6 +1769,7 @@ mod tests {
         let cfg = Config {
             root_dir: source.as_path().to_str().unwrap().to_string(),
             do_import: true,
+            xattr: true,
             ..Default::default()
         };
         let fs = PassthroughFs::<()>::new_shared(cfg).unwrap();
@@ -1279,11 +1850,15 @@ mod tests {
         /// `EAGAIN`; `usize::MAX` never fails, so the inline path always
         /// completes.
         inline_budget: usize,
+        /// Whether the first `write_from()` fails with `EOPNOTSUPP` instead,
+        /// like a file system without `RWF_NOWAIT`.
+        unsupported: bool,
         /// Bytes served by `write_from()` so far.
         inline_served: usize,
         /// Bytes received so far.
         data: Vec<u8>,
-        /// (`inline`/`inline-eagain`/`inline-eof`/`async`, count, offset) per call.
+        /// (`inline`/`inline-eagain`/`inline-eof`/`inline-unsupported`/`async`,
+        /// count, offset) per call.
         events: Vec<(&'static str, usize, u64)>,
     }
 
@@ -1292,6 +1867,7 @@ mod tests {
             PathRecorder {
                 source: source.to_vec(),
                 inline_budget,
+                unsupported: false,
                 inline_served: 0,
                 data: Vec::new(),
                 events: Vec::new(),
@@ -1317,6 +1893,10 @@ mod tests {
             count: usize,
             off: u64,
         ) -> io::Result<usize> {
+            if std::mem::take(&mut self.unsupported) {
+                self.events.push(("inline-unsupported", count, off));
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
             let start = off as usize;
             // Reading past the end of the source is EOF, like a short read
             // from a file smaller than the request.
@@ -1367,7 +1947,11 @@ mod tests {
         let source = TempDir::new().unwrap();
         let path = source.as_path().join("testfile");
         std::fs::write(&path, b"hello world").unwrap();
-        let file = std::fs::File::open(&path).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         // Safe: `fd` doesn't out-live `file`.
         let mut f = NowaitFile {
             fd: unsafe { BorrowedFd::borrow_raw(file.as_raw_fd()) },
@@ -1384,14 +1968,33 @@ mod tests {
                 assert_eq!(n, 11);
                 assert_eq!(&buf, b"hello world");
             }
-            Err(e) => assert!(matches!(
-                e.raw_os_error(),
-                Some(libc::EAGAIN)
-                    | Some(libc::EINVAL)
-                    | Some(libc::ENOSYS)
-                    | Some(libc::EOPNOTSUPP)
-            )),
+            Err(e) => assert!(nowait_fallback(&e, &AtomicBool::new(false)), "{}", e),
         }
+
+        // XFS takes non-blocking writes, and ext4 and tmpfs fail them with
+        // EOPNOTSUPP.
+        let mut data = *b"HELLO";
+        // Safe: the slice points into `data` and doesn't out-live it.
+        let slice = unsafe { FileVolatileSlice::from_raw_ptr(data.as_mut_ptr(), 5) };
+        match f.write_at_volatile(slice, 6) {
+            Ok(n) => {
+                assert_eq!(n, 5);
+                assert_eq!(std::fs::read(&path).unwrap(), b"hello HELLO");
+            }
+            Err(e) => assert!(nowait_fallback(&e, &AtomicBool::new(false)), "{}", e),
+        }
+    }
+
+    // A WRITE that fails after a partial inline write reports the short write.
+    #[test]
+    fn test_after_inline() {
+        let err = || Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        assert_eq!(after_inline(3, Ok(7)).unwrap(), 10);
+        assert_eq!(after_inline(3, err()).unwrap(), 3);
+        assert_eq!(
+            after_inline(0, err()).unwrap_err().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
     }
 
     #[test]
@@ -1581,6 +2184,36 @@ mod tests {
                 [("inline", 3, 0), ("inline-eagain", 7, 3), ("async", 7, 3)]
             );
         });
+    }
+
+    // After a file rejects a non-blocking read, its handle doesn't try
+    // inline again, and without the pool the read uses a blocking file
+    // object.
+    #[test]
+    fn test_async_read_nowait_unsupported() {
+        let (fs, source) = prepare_async_fs();
+        let ctx = prepare_context();
+        std::fs::write(source.as_path().join("testfile"), b"abcdefghij").unwrap();
+        let name = CString::new("testfile").unwrap();
+        let flags = libc::O_RDONLY as u32;
+        let inode = fs.lookup(&ctx, ROOT_ID, &name).unwrap().inode;
+        let handle = fs.open(&ctx, inode, flags, 0).unwrap().0.unwrap();
+
+        let mut w = PathRecorder::new(b"abcdefghij", usize::MAX);
+        w.unsupported = true;
+        let n =
+            async_runtime::block_on(fs.async_read(&ctx, inode, handle, &mut w, 10, 0, None, flags))
+                .unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(w.events, [("inline-unsupported", 10, 0), ("async", 10, 0)]);
+
+        let mut w = PathRecorder::new(b"abcdefghij", usize::MAX);
+        let n =
+            async_runtime::block_on(fs.async_read(&ctx, inode, handle, &mut w, 10, 0, None, flags))
+                .unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(w.data, b"abcdefghij");
+        assert_eq!(w.events, [("async", 10, 0)]);
     }
 
     #[test]
@@ -1826,6 +2459,75 @@ mod tests {
 
         let content = std::fs::read(dir.as_path().join("async_killpriv_file")).unwrap();
         assert_eq!(content, killpriv_payload);
+    }
+
+    // A native write waits for io_uring while an O_DIRECT write on the same
+    // handle is served. The O_DIRECT write must not set O_DIRECT on the
+    // shared file description under the native write, whose unaligned buffer
+    // would then fail with EINVAL. Only io_uring can reorder the two. On tokio
+    // both writes hold the flag guard over their IO, and without the thread
+    // pool tokio-uring writes this reader's data with `pwritev()` too, so the
+    // test turns the pool on.
+    #[test]
+    fn test_async_native_write_with_direct_io() {
+        const BLOCK: usize = 4096;
+
+        let (fs, source) = prepare_async_fs_shared(true);
+        if !supports_direct_io(&source, "test_async_native_write_with_direct_io") {
+            return;
+        }
+        let ctx = prepare_context();
+        let name = CString::new("mixed_io_file").unwrap();
+
+        async_runtime::block_on(async {
+            let args = CreateIn {
+                flags: (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u32,
+                mode: 0o600,
+                umask: 0,
+                fuse_flags: 0,
+            };
+            let (entry, handle, _opts, _) =
+                fs.async_create(&ctx, ROOT_ID, &name, args).await.unwrap();
+            let handle = handle.unwrap();
+
+            // `MemReader` writes from its buffer at the file offset, so the
+            // native write at offset 1 has an unaligned buffer too.
+            let mut native_reader = MemReader(vec![1; BLOCK + 1]);
+            let mut direct_reader = MemReader(vec![2; 3 * BLOCK]);
+            let native = fs.async_write(
+                &ctx,
+                entry.inode,
+                handle,
+                &mut native_reader,
+                BLOCK as u32,
+                1,
+                None,
+                false,
+                libc::O_RDWR as u32,
+                0,
+            );
+            let direct = fs.async_write(
+                &ctx,
+                entry.inode,
+                handle,
+                &mut direct_reader,
+                BLOCK as u32,
+                2 * BLOCK as u64,
+                None,
+                false,
+                (libc::O_RDWR | libc::O_DIRECT) as u32,
+                0,
+            );
+            // Poll the native write first, so it waits for io_uring while
+            // the O_DIRECT write is served.
+            let (native_res, direct_res) = tokio::join!(biased; native, direct);
+            assert_eq!(native_res.unwrap(), BLOCK);
+            assert_eq!(direct_res.unwrap(), BLOCK);
+        });
+
+        let content = std::fs::read(source.as_path().join("mixed_io_file")).unwrap();
+        assert_eq!(&content[1..=BLOCK], &[1; BLOCK][..]);
+        assert_eq!(&content[2 * BLOCK..], &[2; BLOCK][..]);
     }
 
     // With the thread pool, O_DIRECT requests do their IO on the pool's
@@ -2092,6 +2794,122 @@ mod tests {
                 fs.forget(&ctx, entry.inode, 1);
                 count == 1
             });
+        });
+    }
+
+    // With the thread pool enabled, the pool serves the node, xattr and file
+    // handlers too.
+    #[test]
+    fn test_async_pool_node_ops() {
+        let (fs, source) = prepare_async_fs_shared(true);
+        let ctx = prepare_context();
+        let name = |s: &str| CString::new(s).unwrap();
+        let (dir, link, fifo, pipe) = (name("dir"), name("link"), name("fifo"), name("pipe"));
+        let (file, hardlink, xattr) = (name("file"), name("hardlink"), name("user.test"));
+        let tmpfile = name("tmpfile");
+        std::fs::write(source.as_path().join("file"), b"hello").unwrap();
+
+        async_runtime::block_on(async {
+            let dir_ino = fs
+                .async_mkdir(&ctx, ROOT_ID, &dir, 0o755, 0)
+                .await
+                .unwrap()
+                .inode;
+            let link_ino = fs
+                .async_symlink(&ctx, &dir, ROOT_ID, &link)
+                .await
+                .unwrap()
+                .inode;
+            assert_eq!(fs.async_readlink(&ctx, link_ino).await.unwrap(), b"dir");
+            let mode = libc::S_IFIFO | 0o600;
+            fs.async_mknod(&ctx, dir_ino, &fifo, mode, 0, 0)
+                .await
+                .unwrap();
+            fs.async_rename(&ctx, dir_ino, &fifo, ROOT_ID, &pipe, 0)
+                .await
+                .unwrap();
+            fs.async_unlink(&ctx, ROOT_ID, &pipe).await.unwrap();
+            fs.async_rmdir(&ctx, ROOT_ID, &dir).await.unwrap();
+
+            fs.async_statfs(&ctx, ROOT_ID).await.unwrap();
+            fs.async_access(&ctx, ROOT_ID, libc::R_OK as u32)
+                .await
+                .unwrap();
+            let (dh, _) = fs.async_opendir(&ctx, ROOT_ID, 0).await.unwrap();
+            fs.async_releasedir(&ctx, ROOT_ID, 0, dh.unwrap())
+                .await
+                .unwrap();
+
+            // Copy the 5 bytes of the file to its end.
+            let flags = libc::O_RDWR as u32;
+            let ino = fs.async_lookup(&ctx, ROOT_ID, &file).await.unwrap().inode;
+            let linked = fs.async_link(&ctx, ino, ROOT_ID, &hardlink).await;
+            assert_eq!(linked.unwrap().inode, ino);
+            let (fh, _, _) = fs.async_open(&ctx, ino, flags, 0).await.unwrap();
+            let fh = fh.unwrap();
+            let copied = fs.async_copy_file_range(&ctx, ino, fh, 0, ino, fh, 5, 5, 0);
+            assert_eq!(copied.await.unwrap(), 5);
+            let end = fs
+                .async_lseek(&ctx, ino, fh, 0, libc::SEEK_END as u32)
+                .await;
+            assert_eq!(end.unwrap(), 10);
+            fs.async_flush(&ctx, ino, fh, 0).await.unwrap();
+            fs.async_release(&ctx, ino, flags, fh, false, false, None)
+                .await
+                .unwrap();
+
+            // Create an O_TMPFILE file and name it with LINK.
+            let args = CreateIn {
+                flags,
+                mode: 0o600,
+                umask: 0,
+                fuse_flags: 0,
+            };
+            let (entry, fh, _, _) = fs.async_tmpfile(&ctx, ROOT_ID, args).await.unwrap();
+            let linked = fs.async_link(&ctx, entry.inode, ROOT_ID, &tmpfile).await;
+            assert_eq!(linked.unwrap().inode, entry.inode);
+            fs.async_release(&ctx, entry.inode, flags, fh.unwrap(), false, false, None)
+                .await
+                .unwrap();
+            assert!(source.as_path().join("tmpfile").exists());
+
+            match fs.async_setxattr(&ctx, ino, &xattr, b"value", 0).await {
+                Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                    eprintln!(
+                        "skipping the xattr checks: no user xattrs in the temporary directory"
+                    );
+                    return;
+                }
+                r => r.unwrap(),
+            }
+            let size = fs.async_getxattr(&ctx, ino, &xattr, 0).await.unwrap();
+            assert!(matches!(size, GetxattrReply::Count(5)));
+            let list = fs.async_listxattr(&ctx, ino, 64).await.unwrap();
+            // Other xattrs, such as an SELinux label, may be listed too.
+            assert!(matches!(list, ListxattrReply::Names(n)
+                if n.split(|&b| b == 0).any(|x| x == b"user.test")));
+            fs.async_removexattr(&ctx, ino, &xattr).await.unwrap();
+        });
+    }
+
+    // A MKDIR that is dropped while a pool thread serves it drops the lookup
+    // count of the new directory.
+    #[test]
+    fn test_async_pool_dropped_mkdir() {
+        let (fs, source) = prepare_async_fs_shared(true);
+        let ctx = prepare_context();
+        let path = source.as_path().canonicalize().unwrap().join("dir");
+        let name = CString::new("dir").unwrap();
+
+        async_runtime::block_on(async {
+            // The pool thread creates and opens the directory, and then
+            // waits for the inode map to insert the new inode.
+            let mkdir = fs.async_mkdir(&ctx, ROOT_ID, &name, 0o755, 0);
+            drop_while_running(mkdir, &path, fs.inode_map.inodes.read().unwrap()).await;
+            wait_for(|| fds_to(&path) == 0);
+            let entry = fs.lookup(&ctx, ROOT_ID, &name).unwrap();
+            let data = fs.inode_map.get(entry.inode).unwrap();
+            assert_eq!(data.refcount.load(Ordering::Acquire), 1);
         });
     }
 

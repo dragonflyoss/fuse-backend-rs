@@ -16,7 +16,9 @@ use super::{
     Context, DirEntry, Entry, FileLock, GetxattrReply, IoctlData, ListxattrReply, ZeroCopyReader,
     ZeroCopyWriter,
 };
-use crate::abi::fuse_abi::{stat64, statvfs64, CreateIn, FsOptions, OpenOptions, SetattrValid};
+use crate::abi::fuse_abi::{
+    stat64, statvfs64, CreateIn, FsOptions, OpenOptions, SetattrValid, Statx,
+};
 #[cfg(feature = "virtiofs")]
 pub use crate::abi::virtio_fs::RemovemappingOne;
 
@@ -113,6 +115,26 @@ pub trait FileSystem {
         inode: Self::Inode,
         handle: Option<Self::Handle>,
     ) -> io::Result<(stat64, Duration)> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+
+    /// Get attributes for a file / directory like `statx(2)`, which adds the birth time.
+    ///
+    /// `flags` has the `AT_STATX_*` sync flags of the request and `mask` the `STATX_*` bits of
+    /// the fields it asks for. `Statx::mask` says which fields the reply has. The kernel builds
+    /// the caller's stat from the reply and caches it only if it has all of `STATX_BASIC_STATS`,
+    /// so fill those in as for `getattr()`, or start from `Statx::from(stat64)`. The kernel
+    /// sends this only for fields that `getattr()` doesn't return, so far the birth time, and
+    /// after an `ENOSYS` it uses `getattr()` for good. `handle` and the returned `Duration` are
+    /// as for `getattr()`.
+    fn statx(
+        &self,
+        ctx: &Context,
+        inode: Self::Inode,
+        handle: Option<Self::Handle>,
+        flags: u32,
+        mask: u32,
+    ) -> io::Result<(Statx, Duration)> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
@@ -341,6 +363,22 @@ pub trait FileSystem {
         ctx: &Context,
         parent: Self::Inode,
         name: &CStr,
+        args: CreateIn,
+    ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+
+    /// Create and open an unnamed file in the directory `parent`, like `open(2)` with
+    /// `O_TMPFILE`.
+    ///
+    /// Like `create()`, but the file has no name and a link count of 0 until `link()` gives it
+    /// one, which the kernel allows unless `args.flags` has `O_EXCL`. If the file system returns
+    /// `ENOSYS`, the kernel fails this and every later `O_TMPFILE` open with `EOPNOTSUPP`.
+    #[allow(clippy::type_complexity)]
+    fn tmpfile(
+        &self,
+        ctx: &Context,
+        parent: Self::Inode,
         args: CreateIn,
     ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
@@ -923,7 +961,13 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
-    /// Poll a file's events
+    /// Poll a file's events.
+    ///
+    /// Return which of the poll(2) `events` are ready. With `POLL_SCHEDULE_NOTIFY` in `flags`, a
+    /// caller waits for the file, so keep `khandle` and pass it to `Server::notify_poll_wakeup()`
+    /// once an event is ready. If this fails with `ENOSYS`, the kernel stops polling the files of
+    /// the connection and reports them as always ready for reading and writing. Any other error
+    /// makes poll(2) report `POLLERR`.
     fn poll(
         &self,
         ctx: &Context,
@@ -936,9 +980,20 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
-    /// TODO: support this
-    fn notify_reply(&self) -> io::Result<()> {
-        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    /// Receive the data that `Server::notify_retrieve()` asked the kernel for.
+    ///
+    /// `r` holds `size` bytes of `inode`, starting at `offset`, and `unique` is the id passed to
+    /// `notify_retrieve()`. The kernel expects no reply. The default implementation drops the
+    /// data.
+    fn notify_reply(
+        &self,
+        ctx: &Context,
+        inode: Self::Inode,
+        unique: u64,
+        offset: u64,
+        size: u32,
+        r: &mut dyn ZeroCopyReader,
+    ) {
     }
 
     /// Remap the external IDs in context to internal IDs.
@@ -989,6 +1044,17 @@ impl<FS: FileSystem> FileSystem for Arc<FS> {
         handle: Option<Self::Handle>,
     ) -> io::Result<(stat64, Duration)> {
         self.deref().getattr(ctx, inode, handle)
+    }
+
+    fn statx(
+        &self,
+        ctx: &Context,
+        inode: Self::Inode,
+        handle: Option<Self::Handle>,
+        flags: u32,
+        mask: u32,
+    ) -> io::Result<(Statx, Duration)> {
+        self.deref().statx(ctx, inode, handle, flags, mask)
     }
 
     fn setattr(
@@ -1088,6 +1154,15 @@ impl<FS: FileSystem> FileSystem for Arc<FS> {
         args: CreateIn,
     ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
         self.deref().create(ctx, parent, name, args)
+    }
+
+    fn tmpfile(
+        &self,
+        ctx: &Context,
+        parent: Self::Inode,
+        args: CreateIn,
+    ) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions, Option<u32>)> {
+        self.deref().tmpfile(ctx, parent, args)
     }
 
     fn read(
@@ -1415,9 +1490,17 @@ impl<FS: FileSystem> FileSystem for Arc<FS> {
             .poll(ctx, inode, handle, khandle, flags, events)
     }
 
-    /// Send notify reply.
-    fn notify_reply(&self) -> io::Result<()> {
-        self.deref().notify_reply()
+    fn notify_reply(
+        &self,
+        ctx: &Context,
+        inode: Self::Inode,
+        unique: u64,
+        offset: u64,
+        size: u32,
+        r: &mut dyn ZeroCopyReader,
+    ) {
+        self.deref()
+            .notify_reply(ctx, inode, unique, offset, size, r)
     }
 
     #[inline]

@@ -36,7 +36,7 @@ use arc_swap::ArcSwap;
 use fuse_backend_core::abi::fuse_abi::*;
 use fuse_backend_core::api::filesystem::*;
 
-use crate::pseudo_fs::PseudoFs;
+use crate::pseudo_fs::{PseudoFs, PSEUDOFS_DEFAULT_DIR_MODE};
 
 #[cfg(feature = "async-io")]
 mod async_io;
@@ -216,6 +216,16 @@ pub struct VfsOptions {
     /// to remove security.capability xattr and setuid/setgid bits. See details in
     /// comments for HANDLE_KILLPRIV_V2
     pub killpriv_v2: bool,
+
+    /// Permission bits of the directories `Vfs` makes up itself: its root while no file
+    /// system is mounted at `/`, and the directories on the path to each mount point. `Vfs`
+    /// ignores bits outside `0o7777`. It doesn't check the mode itself: the kernel does,
+    /// under `default_permissions`. The default is `0o777`.
+    pub pseudo_dir_mode: u32,
+    /// Owner of those directories. The default is 0.
+    pub pseudo_dir_uid: u32,
+    /// Group of those directories. The default is 0.
+    pub pseudo_dir_gid: u32,
 }
 
 impl VfsOptions {
@@ -251,6 +261,7 @@ impl Default for VfsOptions {
             | FsOptions::HANDLE_KILLPRIV_V2
             | FsOptions::CREATE_SUPP_GROUP
             | FsOptions::DIRECT_IO_ALLOW_MMAP
+            | FsOptions::HAS_EXPIRE_ONLY
             | FsOptions::PERFILE_DAX;
         #[cfg(target_os = "macos")]
         let out_opts = FsOptions::ASYNC_READ | FsOptions::BIG_WRITES | FsOptions::ATOMIC_O_TRUNC;
@@ -267,6 +278,9 @@ impl Default for VfsOptions {
             in_opts: FsOptions::empty(),
             out_opts,
             id_mapping: (0, 0, 0),
+            pseudo_dir_mode: PSEUDOFS_DEFAULT_DIR_MODE,
+            pseudo_dir_uid: 0,
+            pseudo_dir_gid: 0,
         }
     }
 }
@@ -307,7 +321,11 @@ impl Vfs {
             mountpoints: ArcSwap::new(Arc::new(HashMap::new())),
             superblocks: ArcSwap::new(Arc::new(vec![None; MAX_VFS_INDEX])),
             mount_id_mappings: ArcSwap::new(Arc::new(vec![None; MAX_VFS_INDEX])),
-            root: PseudoFs::new(),
+            root: PseudoFs::with_dir_attr(
+                opts.pseudo_dir_mode,
+                opts.pseudo_dir_uid,
+                opts.pseudo_dir_gid,
+            ),
             opts: ArcSwap::new(Arc::new(opts)),
             lock: Mutex::new(()),
             generations: (0..MAX_VFS_INDEX).map(|_| AtomicU32::new(0)).collect(),
@@ -603,14 +621,30 @@ impl Vfs {
     /// If `map_internal_to_external` is false, the external IDs will be mapped
     /// to VFS internal IDs.
     fn remap_attr_id(&self, fs_idx: VfsIndex, map_internal_to_external: bool, attr: &mut stat64) {
+        self.remap_ids(
+            fs_idx,
+            map_internal_to_external,
+            &mut attr.st_uid,
+            &mut attr.st_gid,
+        );
+    }
+
+    /// Like `remap_attr_id()`, for any uid/gid pair.
+    fn remap_ids(
+        &self,
+        fs_idx: VfsIndex,
+        map_internal_to_external: bool,
+        uid: &mut u32,
+        gid: &mut u32,
+    ) {
         if let Some((internal_id, external_id, range)) = self.get_effective_id_mapping(fs_idx) {
             let (from_base, to_base) = if map_internal_to_external {
                 (internal_id, external_id)
             } else {
                 (external_id, internal_id)
             };
-            attr.st_uid = remap_id(attr.st_uid, from_base, to_base, range);
-            attr.st_gid = remap_id(attr.st_gid, from_base, to_base, range);
+            *uid = remap_id(*uid, from_base, to_base, range);
+            *gid = remap_id(*gid, from_base, to_base, range);
         }
     }
 
@@ -621,6 +655,13 @@ impl Vfs {
         attr.st_ino = idata.into();
         self.remap_attr_id(idata.fs_idx(), true, &mut attr);
         attr
+    }
+
+    /// Like `convert_attr()`, for the attributes of `statx()`.
+    fn convert_statx(&self, idata: VfsInode, mut sx: Statx) -> Statx {
+        sx.ino = idata.into();
+        self.remap_ids(idata.fs_idx(), true, &mut sx.uid, &mut sx.gid);
+        sx
     }
 
     /// Convert an entry returned by a backend filesystem of the given mount
@@ -717,6 +758,15 @@ impl Vfs {
         }
     }
 
+    /// A copy of `ctx` for a request that creates a node on the file system `fs_idx`, with its
+    /// supplementary group remapped by `remap_ctx_supp_gid()`. The server parses the group after
+    /// the request-wide id remap, so the create handlers remap it for their mount.
+    fn ctx_for_mount(&self, ctx: &Context, fs_idx: VfsIndex) -> Context {
+        let mut ctx = ctx.clone();
+        self.remap_ctx_supp_gid(&mut ctx, fs_idx);
+        ctx
+    }
+
     fn allocate_fs_idx(&self) -> Result<VfsIndex> {
         let superblocks = self.superblocks.load().deref().deref().clone();
         let start = self.next_super.load(Ordering::SeqCst);
@@ -772,6 +822,22 @@ impl Vfs {
             let fs = self.get_fs_by_idx(inode.fs_idx())?;
             Ok((Right(fs), inode))
         }
+    }
+
+    /// Like `get_real_rootfs()` for two inodes of one request, which have to be on the same file
+    /// system. Fails with EINVAL if they aren't.
+    fn get_real_rootfs_pair(
+        &self,
+        a: VfsInode,
+        b: VfsInode,
+    ) -> Result<(VfsEitherFs<'_>, VfsInode, VfsInode)> {
+        let (root, idata_a) = self.get_real_rootfs(a)?;
+        let (_, idata_b) = self.get_real_rootfs(b)?;
+
+        if idata_a.fs_idx() != idata_b.fs_idx() {
+            return Err(Error::from_raw_os_error(libc::EINVAL));
+        }
+        Ok((root, idata_a, idata_b))
     }
 
     fn lookup_pseudo(
@@ -970,7 +1036,9 @@ pub mod persist {
             }
         }
 
-        fn restore(state: &VfsOptionsState) -> VfsResult<VfsOptions> {
+        // The snapshot doesn't hold the pseudo directory attributes. Keep those of `current`,
+        // which the pseudo fs was built with.
+        fn restore(state: &VfsOptionsState, current: &VfsOptions) -> VfsResult<VfsOptions> {
             Ok(VfsOptions {
                 in_opts: FsOptions::from_bits(state.in_opts).ok_or(VfsError::Persist(
                     "Failed to restore VfsOptions.in_opts".to_owned(),
@@ -990,6 +1058,9 @@ pub mod persist {
                 no_opendir: state.no_opendir,
                 no_writeback: state.no_writeback,
                 killpriv_v2: state.killpriv_v2,
+                pseudo_dir_mode: current.pseudo_dir_mode,
+                pseudo_dir_uid: current.pseudo_dir_uid,
+                pseudo_dir_gid: current.pseudo_dir_gid,
             })
         }
     }
@@ -1140,7 +1211,7 @@ pub mod persist {
                         VfsError::Persist(format!("Failed to load Vfs using snapshot: {:?}", e))
                     })?
                     .0;
-            let opts = VfsOptions::restore(&state.options)?;
+            let opts = VfsOptions::restore(&state.options, &self.opts.load())?;
             self.initialized
                 .store(!opts.in_opts.is_empty(), Ordering::Release);
             self.opts.store(Arc::new(opts));
@@ -1193,6 +1264,28 @@ pub mod persist {
             let vfs = &Vfs::new(VfsOptions::default());
             vfs.restore_from_bytes(&mut buf).unwrap();
             assert_eq!(vfs.next_super.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        // The snapshot leaves the pseudo directory attributes out, so a restored Vfs keeps
+        // the ones it was created with.
+        #[test]
+        fn test_vfs_save_restore_keeps_pseudo_dir_attr() {
+            use crate::{Vfs, VfsOptions};
+
+            let vfs = &Vfs::new(VfsOptions {
+                pseudo_dir_mode: 0o700,
+                ..Default::default()
+            });
+            let mut buf = vfs.save_to_bytes().unwrap();
+
+            let restored_vfs = &Vfs::new(VfsOptions {
+                pseudo_dir_mode: 0o750,
+                pseudo_dir_uid: 1000,
+                ..Default::default()
+            });
+            restored_vfs.restore_from_bytes(&mut buf).unwrap();
+            let opts = restored_vfs.options();
+            assert_eq!((opts.pseudo_dir_mode, opts.pseudo_dir_uid), (0o750, 1000));
         }
 
         // Note: the save/restore tests with real `PassthroughFs` backends
@@ -1366,6 +1459,18 @@ mod tests {
             attr.ino = 1;
             Ok((attr.into(), Duration::from_secs(1)))
         }
+        // Returns the inode and the kernel handle it gets.
+        fn poll(
+            &self,
+            _ctx: &Context,
+            inode: Self::Inode,
+            _handle: Self::Handle,
+            khandle: Self::Handle,
+            _flags: u32,
+            _events: u32,
+        ) -> Result<u32> {
+            Ok((inode << 16 | khandle) as u32)
+        }
     }
 
     pub(crate) struct FakeFileSystemTwo {}
@@ -1377,6 +1482,37 @@ mod tests {
                 inode: 1,
                 ..Default::default()
             })
+        }
+        fn statx(
+            &self,
+            _: &Context,
+            inode: Self::Inode,
+            _: Option<Self::Handle>,
+            _: u32,
+            mask: u32,
+        ) -> Result<(Statx, Duration)> {
+            let sx = Statx {
+                mask,
+                ino: inode,
+                btime: SxTime {
+                    tv_sec: 42,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            Ok((sx, Duration::from_secs(1)))
+        }
+        fn tmpfile(
+            &self,
+            _: &Context,
+            _: Self::Inode,
+            _: CreateIn,
+        ) -> Result<(Entry, Option<u64>, OpenOptions, Option<u32>)> {
+            let entry = Entry {
+                inode: 5,
+                ..Default::default()
+            };
+            Ok((entry, Some(9), OpenOptions::empty(), None))
         }
     }
 
@@ -1733,6 +1869,36 @@ mod tests {
         assert_eq!(vfs.get_effective_id_mapping(idx2), Some((0, 300000, 65536)));
     }
 
+    // The root and the directories on the path to a mount point take their mode, uid and gid
+    // from VfsOptions. Only the permission bits of the mode count.
+    #[test]
+    fn test_vfs_pseudo_dir_attr() {
+        let ctx = Context::new();
+        let attr = |st: stat64| {
+            let attr = Attr::from(st);
+            (attr.mode, attr.uid, attr.gid)
+        };
+
+        let vfs = Vfs::new(VfsOptions::default());
+        let (st, _) = vfs.getattr(&ctx, ROOT_ID.into(), None).unwrap();
+        assert_eq!(attr(st), (S_IFDIR | 0o777, 0, 0));
+
+        let vfs = Vfs::new(VfsOptions {
+            pseudo_dir_mode: S_IFCHR | 0o2750,
+            pseudo_dir_uid: 1000,
+            pseudo_dir_gid: 100,
+            ..Default::default()
+        });
+        vfs.mount(Box::new(FakeFileSystemOne {}), "/x/y").unwrap();
+        let expected = (S_IFDIR | 0o2750, 1000, 100);
+        let (st, _) = vfs.getattr(&ctx, ROOT_ID.into(), None).unwrap();
+        assert_eq!(attr(st), expected);
+        let x = vfs
+            .lookup(&ctx, ROOT_ID.into(), CString::new("x").unwrap().as_c_str())
+            .unwrap();
+        assert_eq!(attr(x.attr), expected);
+    }
+
     #[test]
     fn test_vfs_lookup() {
         let vfs = Vfs::new(VfsOptions::default());
@@ -1771,6 +1937,67 @@ mod tests {
             .getattr(&ctx, VfsInode(0x100_0000_0000_0001), None)
             .unwrap();
         assert_eq!(stat.st_ino, 0x100_0000_0000_0001);
+    }
+
+    /// Mounts a backend without statx() at /x/y and one with it at /z, whose uid 0 maps to
+    /// 1000, and returns their root inodes.
+    pub(crate) fn mount_statx_backends(vfs: &Vfs) -> (VfsInode, VfsInode) {
+        let one = vfs.mount(Box::new(FakeFileSystemOne {}), "/x/y").unwrap();
+        let two = vfs
+            .mount_with_id_mapping(Box::new(FakeFileSystemTwo {}), "/z", Some((0, 1000, 1)))
+            .unwrap();
+        (VfsInode::new(one, 1), VfsInode::new(two, 1))
+    }
+
+    #[test]
+    fn test_vfs_statx() {
+        let vfs = Vfs::new(VfsOptions::default());
+        let ctx = Context::new();
+        let (one, two) = mount_statx_backends(&vfs);
+        let mask = STATX_BASIC_STATS | STATX_BTIME;
+
+        // The pseudo file system and a backend without statx() answer with getattr(), so that
+        // they don't turn STATX off for the whole mount.
+        let (sx, _) = vfs.statx(&ctx, ROOT_ID.into(), None, 0, mask).unwrap();
+        assert_eq!(sx.mask, STATX_BASIC_STATS);
+        let (sx, _) = vfs.statx(&ctx, one, None, 0, mask).unwrap();
+        assert_eq!((sx.mask, sx.ino), (STATX_BASIC_STATS, one.into()));
+
+        let (sx, _) = vfs.statx(&ctx, two, None, 0, mask).unwrap();
+        assert_eq!((sx.mask, sx.ino), (mask, two.into()));
+        assert_eq!((sx.uid, sx.btime.tv_sec), (1000, 42));
+    }
+
+    #[test]
+    fn test_vfs_poll() {
+        let vfs = Vfs::new(VfsOptions::default());
+        let ctx = Context::new();
+        vfs.mount(Box::new(FakeFileSystemOne {}), "/x").unwrap();
+
+        // The mounted file system gets its own inode number and the kernel's handle.
+        let polled = vfs.poll(&ctx, VfsInode(0x100_0000_0000_0001), 0, 7, 0, 0);
+        assert_eq!(polled.unwrap(), 1 << 16 | 7);
+    }
+
+    #[test]
+    fn test_vfs_tmpfile() {
+        let vfs = Vfs::new(VfsOptions::default());
+        let ctx = Context::new();
+        let one = vfs.mount(Box::new(FakeFileSystemOne {}), "/x/y").unwrap();
+        let two = vfs.mount(Box::new(FakeFileSystemTwo {}), "/z").unwrap();
+
+        // The pseudo file system and a backend without tmpfile() answer EOPNOTSUPP, which
+        // doesn't turn O_TMPFILE off for the other mounts like ENOSYS would.
+        for parent in [ROOT_ID.into(), VfsInode::new(one, 1)] {
+            let err = vfs.tmpfile(&ctx, parent, CreateIn::default()).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
+        }
+
+        let (entry, handle, _, _) = vfs
+            .tmpfile(&ctx, VfsInode::new(two, 1), CreateIn::default())
+            .unwrap();
+        assert_eq!(entry.inode, u64::from(VfsInode::new(two, 5)));
+        assert_eq!(handle, Some(9));
     }
 
     #[test]

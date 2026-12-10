@@ -1,11 +1,44 @@
 name: Rust
 
 on:
+  # Runner budget (2026-11-25): pushes used to trigger the full 5-arch
+  # matrix on every branch, and the e2e suites in xfstests.yml used to
+  # run on every push and pull request too. Together that was ~10
+  # concurrent jobs per push, which saturated the shared org runner
+  # pool and got Actions disabled repo-wide. Pushes and pull requests
+  # now run only the always-on checks: the amd64 CI job below, MSRV,
+  # Macos-CI and deny. The other arch rows (the four CI-heavy jobs) run on the
+  # nightly schedule, on demand through the arch input, and when a
+  # maintainer adds the `run-heavy-ci` label: once the always-on checks
+  # pass, that label runs the full 5-arch set (and, in xfstests.yml, the e2e
+  # suites) as PR checks for an early preview. The label gates the add
+  # event only — a later push re-skips the heavy rows until the label is
+  # removed and re-added. The enforced gate is the merge queue: the
+  # heavy rows are required checks, but on ordinary PR events their jobs
+  # are skipped, and GitHub counts a skipped check as passed, so the PR
+  # can enter the queue. On merge_group events all five arch jobs run
+  # for real on the merge candidate, and the PR merges only when every
+  # row is green. Removing the label re-skips the heavy rows, clearing a
+  # failed preview without a new push. (Label events also re-report the
+  # always-on checks as skipped, which can mask a failed always-on check
+  # on the PR page; the queue re-runs them, so the gate still holds.)
   push:
-    branches: '*'
+    branches: [ master ]
   pull_request:
     branches: [ master ]
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
+  merge_group:
+  schedule:
+    # All five arch jobs nightly at an off-peak hour (02:30 UTC);
+    # schedule events run the default branch's copy of this workflow.
+    - cron: '30 2 * * *'
   workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Architecture to check (all = every arch)'
+        type: choice
+        options: [all, amd64, arm64, ppc64le, riscv64, s390x]
+        default: all
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +47,23 @@ env:
 jobs:
   CI:
     runs-on: ubuntu-latest
+    # The always-on amd64 row: runs on push and on ordinary pull-request
+    # events (see the runner budget note at the top of this file), and
+    # also on the nightly schedule, on manual dispatch, on pull requests
+    # labeled `run-heavy-ci`, and on every merge-queue candidate. Label
+    # add/remove events with any other label run nothing here, so adding
+    # e.g. `run-benchmark` does not re-run the always-on checks.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'amd64'))
+      || github.event_name == 'push'
+      || (github.event_name == 'pull_request'
+      && ((github.event.action != 'labeled' && github.event.action != 'unlabeled')
+      || (github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')))
     # The smoke step mounts real FUSE filesystems; a hung request through
     # them never returns, and cargo's "over 60 seconds" notice does not abort
     # the test. Bound the job so a hang fails loudly instead of sitting for
@@ -21,7 +71,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        arch: [amd64, arm64, ppc64le, riscv64, s390x]
+        arch: [amd64]
     steps:
     - uses: actions/checkout@v3
     - name: Cache cargo
@@ -77,6 +127,152 @@ jobs:
         run_privileged make smoke-all
         sudo chown -R $(id -u):$(id -g) "${HOME}/.cargo"
 
+  CI-arm64:
+    name: CI-heavy (arm64)
+    runs-on: ubuntu-latest
+    # One static job per arch instead of a matrix: a matrix job whose
+    # job-level if is false reports a single aggregate check ("CI-heavy"),
+    # while a running matrix reports per-leg names ("CI-heavy (arm64)") —
+    # the asymmetry makes either name unusable as a required check, since
+    # the PR side and the merge-queue side would never agree. A static
+    # job reports the same name whether skipped or run. (The matrix
+    # context is also unavailable in job-level ifs, actions/runner#1985.)
+    # These rows run on the nightly schedule, on manual dispatch, on pull
+    # requests labeled `run-heavy-ci` (early preview), and on every
+    # merge-queue candidate (the enforced pre-merge gate). On ordinary PR
+    # events and on other label add/remove events the job is skipped and
+    # its check counts as passed — that is what lets these rows be
+    # required checks without running on every PR. Removing
+    # `run-heavy-ci` re-skips them, so a failed preview stops blocking
+    # the queue.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'arm64'))
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-arm64
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      run: |
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=aarch64-unknown-linux-musl -e CARGO=cross check
+
+  CI-ppc64le:
+    name: CI-heavy (ppc64le)
+    runs-on: ubuntu-latest
+    # Same gating as CI-arm64 above; see the comment there.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'ppc64le'))
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-ppc64le
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      run: |
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=powerpc64le-unknown-linux-gnu -e CARGO=cross check
+
+  CI-riscv64:
+    name: CI-heavy (riscv64)
+    runs-on: ubuntu-latest
+    # Same gating as CI-arm64 above; see the comment there.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 'riscv64'))
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-riscv64
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      run: |
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=riscv64gc-unknown-linux-gnu -e CARGO=cross check
+
+  CI-s390x:
+    name: CI-heavy (s390x)
+    runs-on: ubuntu-latest
+    # Same gating as CI-arm64 above; see the comment there.
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'merge_group'
+      || (github.event_name == 'workflow_dispatch'
+      && (github.event.inputs.arch == 'all'
+      || github.event.inputs.arch == 's390x'))
+      || (github.event_name == 'pull_request'
+      && github.event.action == 'labeled'
+      && github.event.label.name == 'run-heavy-ci')
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        key: ${{ runner.os }}-cargo-s390x
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    - name: build and check
+      run: |
+        cargo install --version 0.2.5 cross
+        rustup component add rustfmt clippy
+        make -e RUST_TARGET=s390x-unknown-linux-gnu -e CARGO=cross check
+
   MSRV:
     # `CI` builds on `stable` only, so nothing notices when a change quietly
     # needs a newer rustc than the declared `rust-version`; the
@@ -89,6 +285,11 @@ jobs:
     # `simple_logger` 5.2 floors `time` at a release needing rustc 1.88), so
     # they are excluded; the stable-toolchain jobs still build them (`CI`
     # runs the benchmark smoke, `xfstests` and `benchmark` build the daemons).
+    # Skip label add/remove events: the always-on checks already ran on
+    # the PR's opened/synchronize event, and a label must not re-run them.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -125,6 +326,10 @@ jobs:
       run: cargo check --workspace --all-features --all-targets --exclude passthrough --exclude overlay --exclude fuse-backend-rs-benchmark
 
   Macos-CI:
+    # Skip label add/remove events, like the MSRV job above.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
     runs-on: macos-latest
     # The e2e mounts a fuse-t filesystem; a hung request through a hard NFS
     # mount never returns, and without a timeout the job sits for GitHub's
@@ -154,8 +359,83 @@ jobs:
         run: |
           make smoke-macos
 
+  Fuzz:
+    # The fuzz crates are a workspace of their own. Their tests check the
+    # seeds, replay the inputs that once broke the server and run a short
+    # mutation loop on stable. The fuzz targets need nightly, and run on pull
+    # requests only.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v3
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2.2.0
+      with:
+        cache-on-failure: true
+        workspaces: fuzz
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+        components: rustfmt, clippy
+    - name: Check and replay the fuzz inputs
+      working-directory: fuzz
+      run: |
+        cargo fmt --all -- --check
+        cargo clippy --all-targets -- -Dwarnings
+        cargo test -p common
+    - name: Fuzz
+      if: github.event_name == 'pull_request'
+      working-directory: fuzz
+      run: |
+        rustup toolchain install nightly --profile minimal
+        cargo install cargo-fuzz --version 0.13.2 --locked
+        cargo +nightly fuzz build
+        for target in server async_server; do
+          cargo +nightly fuzz run "$target" -- -max_total_time=300 -timeout=60 &
+        done
+        rc=0
+        for job in $(jobs -p); do wait "$job" || rc=1; done
+        exit $rc
+    - name: Keep the failing inputs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzz-artifacts
+        path: fuzz/artifacts
+        if-no-files-found: ignore
+
+  FreeBSD-CI:
+    # GitHub has no FreeBSD runner, so this runs in a FreeBSD VM.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: build and check
+        uses: vmactions/freebsd-vm@v1.6.0
+        with:
+          release: "14.5"
+          envs: CARGO_TERM_COLOR RUST_BACKTRACE
+          copyback: false
+          prepare: |
+            # rustup.sh needs curl.
+            pkg install -y curl gmake
+            # rustup keeps the VM on the latest stable toolchain, like the
+            # Linux rows, instead of the quarterly pkg snapshot.
+            fetch https://sh.rustup.rs -o /tmp/rustup.sh
+            sh /tmp/rustup.sh -y --profile minimal --component rustfmt
+          run: |
+            . $HOME/.cargo/env
+            gmake check-freebsd
+
   deny:
     name: Cargo Deny
+    # Skip label add/remove events, like the MSRV job above.
+    if: >-
+      github.event_name != 'pull_request'
+      || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

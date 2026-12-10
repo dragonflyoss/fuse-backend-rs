@@ -3,6 +3,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE-BSD-3-Clause file.
 
+#[cfg(feature = "fusedev")]
+use std::ffi::CStr;
 use std::io::{self, IoSlice, Read};
 use std::mem::size_of;
 use std::sync::atomic::Ordering;
@@ -103,72 +105,244 @@ pub(super) fn parse_create_extensions(options: &FsOptions, mut tail: &[u8]) -> R
     Ok(supp_gid)
 }
 
+/// The RENAME2 flags that the server passes on to the file system.
+pub(super) const RENAME2_FLAGS: u32 = RENAME_EXCHANGE | RENAME_NOREPLACE | RENAME_WHITEOUT;
+
+/// Splits a SETXATTR body into the name, with its '\0', and the value, which has to be `size`
+/// bytes long.
+pub(super) fn split_setxattr_body(buf: &[u8], size: u32) -> Result<(&[u8], &[u8])> {
+    // The name ends at the first '\0', and the value follows it.
+    let split_pos = buf
+        .iter()
+        .position(|c| *c == b'\0')
+        .map(|p| p + 1)
+        .ok_or(Error::MissingParameter)?;
+    let (name, value) = buf.split_at(split_pos);
+
+    if size != value.len() as u32 {
+        return Err(Error::InvalidXattrSize((size, value.len())));
+    }
+    Ok((name, value))
+}
+
+/// The `flush`, `flock_release` and `lock_owner` arguments of `release()` for a RELEASE request.
+pub(super) fn release_args(release_flags: u32, lock_owner: u64) -> (bool, bool, Option<u64>) {
+    let flush = release_flags & RELEASE_FLUSH != 0;
+    let flock_release = release_flags & RELEASE_FLOCK_UNLOCK != 0;
+    let lock_owner = (flush || flock_release).then_some(lock_owner);
+    (flush, flock_release, lock_owner)
+}
+
+/// The server's reply to a GETXATTR or LISTXATTR.
+pub(super) enum XattrReply {
+    /// The length the caller needs, in a `GetxattrOut`.
+    Size(u32),
+    /// The value or the name list.
+    Data(Vec<u8>),
+}
+
+impl From<GetxattrReply> for XattrReply {
+    fn from(reply: GetxattrReply) -> Self {
+        match reply {
+            GetxattrReply::Value(data) => XattrReply::Data(data),
+            GetxattrReply::Count(size) => XattrReply::Size(size),
+        }
+    }
+}
+
+impl From<ListxattrReply> for XattrReply {
+    fn from(reply: ListxattrReply) -> Self {
+        match reply {
+            ListxattrReply::Names(data) => XattrReply::Data(data),
+            ListxattrReply::Count(size) => XattrReply::Size(size),
+        }
+    }
+}
+
+impl XattrReply {
+    /// Applies the xattr size rules for a request whose buffer holds `size` bytes, so that the
+    /// kernel accepts the reply.
+    pub(super) fn fit(self, size: u32) -> io::Result<Self> {
+        match self {
+            // A zero size asks only for the length. The kernel has no buffer for the data,
+            // expects the needed size in a GetxattrOut, and would reject the data with EINVAL.
+            XattrReply::Data(data) if size == 0 => Ok(XattrReply::Size(data.len() as u32)),
+            // The kernel reads the data straight into the `size` bytes the caller reserved and
+            // rejects a longer reply with EINVAL, so answer with the ERANGE the xattr protocol
+            // defines for a buffer too small to hold it.
+            XattrReply::Data(data) if data.len() > size as usize => {
+                Err(io::Error::from_raw_os_error(libc::ERANGE))
+            }
+            // A nonzero size asks for the data, and a length reply has none. The kernel would
+            // copy the 8-byte GetxattrOut out as the data, so answer with the EINVAL it would
+            // reject that reply with.
+            XattrReply::Size(_) if size != 0 => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            reply => Ok(reply),
+        }
+    }
+}
+
 impl<F: FileSystem + Sync> Server<F> {
+    /// Send the notification `code` with the body `parts` through `w`.
+    #[cfg(feature = "fusedev")]
+    fn notify<W: Writer>(mut w: W, code: NotifyOpcode, parts: &[&[u8]]) -> Result<usize> {
+        let len = size_of::<OutHeader>() + parts.iter().map(|part| part.len()).sum::<usize>();
+        if len > u32::MAX as usize {
+            return Err(Error::EncodeMessage(io::Error::from_raw_os_error(
+                libc::EINVAL,
+            )));
+        }
+        let header = OutHeader {
+            len: len as u32,
+            unique: 0,
+            error: code as i32,
+        };
+        let mut buffer_writer = w.split_at(0).map_err(Error::FailedToSplitWriter)?;
+        buffer_writer
+            .write_obj(header)
+            .map_err(Error::FailedToWrite)?;
+        for part in parts {
+            buffer_writer
+                .write_all(part)
+                .map_err(Error::FailedToWrite)?;
+        }
+        buffer_writer.commit(None).map_err(Error::InvalidMessage)
+    }
+
+    #[cfg(feature = "fusedev")]
+    fn notify_entry<W: Writer>(w: W, parent: u64, name: &CStr, flags: u32) -> Result<usize> {
+        let entry = NotifyInvalEntryOut {
+            parent,
+            namelen: name.to_bytes().len() as u32,
+            flags,
+        };
+        Self::notify(
+            w,
+            NotifyOpcode::InvalEntry,
+            &[entry.as_slice(), name.to_bytes_with_nul()],
+        )
+    }
+
     #[cfg(feature = "fusedev")]
     /// Use to send notify msg to kernel fuse
     ///
     /// The write waits for the lock of `parent`, which a lookup in it holds until its reply, so
     /// don't call this from a thread that serves requests. Any fd of the connection works.
-    pub fn notify_inval_entry<W: Writer>(
-        &self,
-        mut w: W,
-        parent: u64,
-        name: &std::ffi::CStr,
-    ) -> Result<usize> {
-        let mut buffer_writer = w.split_at(0).map_err(Error::FailedToSplitWriter)?;
-        let mut entry = NotifyInvalEntryOut::default();
-        let mut header = OutHeader::default();
-        let name_with_null = name.to_bytes_with_nul();
-        header.unique = 0;
-        header.error = NotifyOpcode::InvalEntry as i32;
-        header.len = std::mem::size_of::<OutHeader>() as u32
-            + std::mem::size_of::<NotifyInvalEntryOut>() as u32
-            + name_with_null.len() as u32;
-        // the namelne don't contains the nul
-        entry.namelen = (name_with_null.len() - 1) as u32;
-        entry.parent = parent;
-
-        buffer_writer
-            .write_obj(header)
-            .map_err(Error::FailedToWrite)?;
-        buffer_writer
-            .write_obj(entry)
-            .map_err(Error::FailedToWrite)?;
-        buffer_writer
-            .write(name_with_null)
-            .map_err(Error::FailedToWrite)?;
-        buffer_writer.commit(None).map_err(Error::InvalidMessage)
+    pub fn notify_inval_entry<W: Writer>(&self, w: W, parent: u64, name: &CStr) -> Result<usize> {
+        Self::notify_entry(w, parent, name, 0)
     }
+
+    /// Expire the kernel's entry for `name` in `parent` without dropping it. The kernel looks the
+    /// name up again on its next use, and open files and mounts on the entry stay.
+    ///
+    /// Fails with `ENOSYS` unless the file system enabled `FsOptions::HAS_EXPIRE_ONLY` at INIT,
+    /// because an older kernel would drop the entry. The write waits for the lock of `parent`,
+    /// as in `notify_inval_entry()`.
+    #[cfg(all(feature = "fusedev", target_os = "linux"))]
+    pub fn notify_expire_entry<W: Writer>(&self, w: W, parent: u64, name: &CStr) -> Result<usize> {
+        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
+        if !options.contains(FsOptions::HAS_EXPIRE_ONLY) {
+            return Err(Error::EncodeMessage(io::Error::from_raw_os_error(
+                libc::ENOSYS,
+            )));
+        }
+        Self::notify_entry(w, parent, name, EXPIRE_ONLY)
+    }
+
+    /// Tell the kernel that `name` in `parent`, the inode `child`, was deleted.
+    ///
+    /// This drops the entry like `notify_inval_entry()`. If the entry is `child`, the kernel also
+    /// unlinks it, so its open files get a link count of 0. The kernel fails with `ENOENT` if it
+    /// has no such entry or the entry is another inode, `ENOTEMPTY` for a directory with cached
+    /// entries, and `EBUSY` for a mount point. The write waits for the locks of `parent` and
+    /// `child`, so don't call this from a thread that serves requests.
+    #[cfg(feature = "fusedev")]
+    pub fn notify_delete<W: Writer>(
+        &self,
+        w: W,
+        parent: u64,
+        child: u64,
+        name: &CStr,
+    ) -> Result<usize> {
+        let delete = NotifyDeleteOut {
+            parent,
+            child,
+            namelen: name.to_bytes().len() as u32,
+            padding: 0,
+        };
+        Self::notify(
+            w,
+            NotifyOpcode::Delete,
+            &[delete.as_slice(), name.to_bytes_with_nul()],
+        )
+    }
+
     /// Notify the kernel that an inode's data has been invalidated.
     #[cfg(feature = "fusedev")]
     pub fn notify_inval_inode<W: Writer>(
         &self,
-        mut w: W,
+        w: W,
         ino: u64,
         off: u64,
         len: u64,
     ) -> Result<usize> {
-        let mut buffer_writer = w.split_at(0).map_err(Error::FailedToSplitWriter)?;
-        let mut header = OutHeader::default();
-        let mut inode = NotifyInvalInodeOut::default();
-
-        header.unique = 0;
-        header.error = NotifyOpcode::InvalInode as i32;
-        header.len = std::mem::size_of::<OutHeader>() as u32
-            + std::mem::size_of::<NotifyInvalInodeOut>() as u32;
-
-        inode.ino = ino;
-        inode.off = off as i64;
-        inode.len = len as i64;
-
-        buffer_writer
-            .write_obj(header)
-            .map_err(Error::FailedToWrite)?;
-        buffer_writer
-            .write_obj(inode)
-            .map_err(Error::FailedToWrite)?;
-        buffer_writer.commit(None).map_err(Error::InvalidMessage)
+        let inode = NotifyInvalInodeOut {
+            ino,
+            off: off as i64,
+            len: len as i64,
+        };
+        Self::notify(w, NotifyOpcode::InvalInode, &[inode.as_slice()])
     }
+
+    /// Put `data` into the kernel's page cache of the regular file `ino`, at `offset`.
+    ///
+    /// Reads of the stored range don't reach the file system. The exception is a page that wasn't
+    /// cached and that the data covers only in part, unless the data runs from the start of that
+    /// page to the end of the file. Data past the end of the file grows it. `w` needs room for
+    /// `data` and 40 bytes of headers. The kernel fails with `ENOENT` if it has no inode `ino`.
+    #[cfg(feature = "fusedev")]
+    pub fn notify_store<W: Writer>(
+        &self,
+        w: W,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize> {
+        let store = NotifyStoreOut {
+            nodeid: ino,
+            offset,
+            size: data.len() as u32,
+            padding: 0,
+        };
+        Self::notify(w, NotifyOpcode::Store, &[store.as_slice(), data])
+    }
+
+    /// Ask the kernel for up to `size` bytes of the regular file `ino` from its page cache,
+    /// starting at `offset`.
+    ///
+    /// The kernel answers with a request that the server passes to `FileSystem::notify_reply()`
+    /// along with `unique`. The data ends at the first page that isn't cached, at the end of
+    /// the file or at the connection's max write size, so it can be shorter than `size` or
+    /// empty. The kernel fails with `ENOENT` if it has no inode `ino`.
+    #[cfg(feature = "fusedev")]
+    pub fn notify_retrieve<W: Writer>(
+        &self,
+        w: W,
+        unique: u64,
+        ino: u64,
+        offset: u64,
+        size: u32,
+    ) -> Result<usize> {
+        let retrieve = Notify_Retrieve_Out {
+            notify_unique: unique,
+            nodeid: ino,
+            offset,
+            size,
+            padding: 0,
+        };
+        Self::notify(w, NotifyOpcode::Retrieve, &[retrieve.as_slice()])
+    }
+
     #[cfg(feature = "fusedev")]
     /// Send a resend notification message to the kernel via FUSE. This function should be invoked as part of
     /// the crash recovery routine. Given that FUSE initialization does not occur again during recovery,
@@ -176,20 +350,50 @@ impl<F: FileSystem + Sync> Server<F> {
     /// of the upper layers to verify and persist the kernel's support for this feature upon the initial FUSE setup.
     ///
     /// Resent requests have `UNIQUE_RESEND` set in their unique id, which the reply keeps.
-    pub fn notify_resend<W: Writer>(&self, mut w: W) -> Result<()> {
+    pub fn notify_resend<W: Writer>(&self, w: W) -> Result<()> {
+        Self::notify(w, NotifyOpcode::Resend, &[]).map(|_| ())
+    }
+
+    /// Make the kernel look up again every entry it cached before this call (Linux 6.16).
+    ///
+    /// Older kernels fail with `EINVAL`.
+    #[cfg(all(feature = "fusedev", target_os = "linux"))]
+    pub fn notify_increment_epoch<W: Writer>(&self, w: W) -> Result<usize> {
+        Self::notify(w, NotifyOpcode::IncEpoch, &[])
+    }
+
+    /// Ask the kernel to drop the unused entries of `inodes` (Linux 6.17), so that it forgets each
+    /// inode that no open file or other entry holds.
+    ///
+    /// Older kernels fail with `EINVAL`.
+    #[cfg(all(feature = "fusedev", target_os = "linux"))]
+    pub fn notify_prune<W: Writer>(&self, w: W, inodes: &[u64]) -> Result<usize> {
+        let prune = NotifyPruneOut {
+            count: inodes.len() as u32,
+            padding: 0,
+            spare: 0,
+        };
+        let ids: Vec<u8> = inodes.iter().flat_map(|ino| ino.to_ne_bytes()).collect();
+        Self::notify(w, NotifyOpcode::Prune, &[prune.as_slice(), &ids])
+    }
+
+    /// Wake the poll(2) calls that wait for the file with the kernel handle `kh`, which
+    /// `FileSystem::poll()` got. The kernel then polls the file again.
+    #[cfg(feature = "fusedev")]
+    pub fn notify_poll_wakeup<W: Writer>(&self, mut w: W, kh: u64) -> Result<usize> {
         let mut buffer_writer = w.split_at(0).map_err(Error::FailedToSplitWriter)?;
-        let header = {
-            OutHeader {
-                len: std::mem::size_of::<OutHeader>() as u32,
-                unique: 0,
-                error: NotifyOpcode::Resend as i32,
-            }
+        let header = OutHeader {
+            len: (size_of::<OutHeader>() + size_of::<NotifyPollWakeupOut>()) as u32,
+            unique: 0,
+            error: NotifyOpcode::Poll as i32,
         };
         buffer_writer
             .write_obj(header)
             .map_err(Error::FailedToWrite)?;
-        buffer_writer.commit(None).map_err(Error::InvalidMessage)?;
-        Ok(())
+        buffer_writer
+            .write_obj(NotifyPollWakeupOut { kh })
+            .map_err(Error::FailedToWrite)?;
+        buffer_writer.commit(None).map_err(Error::InvalidMessage)
     }
 
     /// Main entrance to handle requests from the transport layer.
@@ -291,6 +495,8 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Rename2 as u32 => self.rename2(ctx),
             x if x == Opcode::Lseek as u32 => self.lseek(ctx),
             x if x == Opcode::CopyFileRange as u32 => self.copy_file_range(ctx),
+            x if x == Opcode::Tmpfile as u32 => self.create(ctx),
+            x if x == Opcode::Statx as u32 => self.statx(ctx),
             #[cfg(feature = "virtiofs")]
             x if x == Opcode::SetupMapping as u32 => self.setupmapping(ctx, vu_req),
             #[cfg(feature = "virtiofs")]
@@ -382,6 +588,29 @@ impl<F: FileSystem + Sync> Server<F> {
         ctx.handle_attr_result(result)
     }
 
+    fn statx<S: BitmapSlice, W: Writer>(&self, ctx: &mut SrvContext<'_, F, S, W>) -> Result<usize> {
+        let StatxIn {
+            getattr_flags,
+            fh,
+            sx_flags,
+            sx_mask,
+            ..
+        } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
+        let handle = if (getattr_flags & GETATTR_FH) != 0 {
+            Some(fh.into())
+        } else {
+            None
+        };
+
+        match self
+            .fs
+            .statx(ctx.context(), ctx.nodeid(), handle, sx_flags, sx_mask)
+        {
+            Ok(res) => ctx.reply_ok(Some(ServerUtil::statx_out(res)), None),
+            Err(e) => ctx.reply_error(e),
+        }
+    }
+
     fn setattr<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
@@ -401,7 +630,7 @@ impl<F: FileSystem + Sync> Server<F> {
         ctx.handle_attr_result(result)
     }
 
-    pub(super) fn readlink<S: BitmapSlice, W: Writer>(
+    fn readlink<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -414,7 +643,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn symlink<S: BitmapSlice, W: Writer>(
+    fn symlink<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -433,10 +662,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn mknod<S: BitmapSlice, W: Writer>(
-        &self,
-        ctx: &mut SrvContext<'_, F, S, W>,
-    ) -> Result<usize> {
+    fn mknod<S: BitmapSlice, W: Writer>(&self, ctx: &mut SrvContext<'_, F, S, W>) -> Result<usize> {
         let MknodIn {
             mode, rdev, umask, ..
         } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
@@ -460,10 +686,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn mkdir<S: BitmapSlice, W: Writer>(
-        &self,
-        ctx: &mut SrvContext<'_, F, S, W>,
-    ) -> Result<usize> {
+    fn mkdir<S: BitmapSlice, W: Writer>(&self, ctx: &mut SrvContext<'_, F, S, W>) -> Result<usize> {
         let MkdirIn { mode, umask } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
         let buf = ServerUtil::get_message_body(&mut ctx.r, &ctx.in_header, size_of::<MkdirIn>())?;
         let name = bytes_to_cstr(buf.as_ref()).map_err(|e| {
@@ -485,7 +708,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn unlink<S: BitmapSlice, W: Writer>(
+    fn unlink<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -501,10 +724,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn rmdir<S: BitmapSlice, W: Writer>(
-        &self,
-        ctx: &mut SrvContext<'_, F, S, W>,
-    ) -> Result<usize> {
+    fn rmdir<S: BitmapSlice, W: Writer>(&self, ctx: &mut SrvContext<'_, F, S, W>) -> Result<usize> {
         let buf = ServerUtil::get_message_body(&mut ctx.r, &ctx.in_header, 0)?;
         let name = bytes_to_cstr(buf.as_ref()).map_err(|e| {
             debug!("fuse: bytes to cstr error: {:?}, {:?}", buf, e);
@@ -517,7 +737,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn do_rename<S: BitmapSlice, W: Writer>(
+    fn do_rename<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
         msg_size: usize,
@@ -540,7 +760,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn rename<S: BitmapSlice, W: Writer>(
+    fn rename<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -549,21 +769,18 @@ impl<F: FileSystem + Sync> Server<F> {
         self.do_rename(ctx, size_of::<RenameIn>(), newdir, 0)
     }
 
-    pub(super) fn rename2<S: BitmapSlice, W: Writer>(
+    fn rename2<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
         let Rename2In { newdir, flags, .. } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
 
-        let flags = flags & (RENAME_EXCHANGE | RENAME_NOREPLACE | RENAME_WHITEOUT);
+        let flags = flags & RENAME2_FLAGS;
 
         self.do_rename(ctx, size_of::<Rename2In>(), newdir, flags)
     }
 
-    pub(super) fn link<S: BitmapSlice, W: Writer>(
-        &self,
-        ctx: &mut SrvContext<'_, F, S, W>,
-    ) -> Result<usize> {
+    fn link<S: BitmapSlice, W: Writer>(&self, ctx: &mut SrvContext<'_, F, S, W>) -> Result<usize> {
         let LinkIn { oldnodeid } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
         let buf = ServerUtil::get_message_body(&mut ctx.r, &ctx.in_header, size_of::<LinkIn>())?;
         let name = bytes_to_cstr(buf.as_ref()).map_err(|e| {
@@ -681,7 +898,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn statfs<S: BitmapSlice, W: Writer>(
+    fn statfs<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -691,7 +908,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn release<S: BitmapSlice, W: Writer>(
+    fn release<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -702,13 +919,7 @@ impl<F: FileSystem + Sync> Server<F> {
             lock_owner,
         } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
 
-        let flush = release_flags & RELEASE_FLUSH != 0;
-        let flock_release = release_flags & RELEASE_FLOCK_UNLOCK != 0;
-        let lock_owner = if flush || flock_release {
-            Some(lock_owner)
-        } else {
-            None
-        };
+        let (flush, flock_release, lock_owner) = release_args(release_flags, lock_owner);
 
         match self.fs.release(
             ctx.context(),
@@ -739,7 +950,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn setxattr<S: BitmapSlice, W: Writer>(
+    fn setxattr<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -747,16 +958,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let buf =
             ServerUtil::get_message_body(&mut ctx.r, &ctx.in_header, size_of::<SetxattrIn>())?;
 
-        // The name and value and encoded one after another and separated by a '\0' character.
-        let split_pos = match buf.iter().position(|c| *c == b'\0').map(|p| p + 1) {
-            Some(p) => p,
-            None => return Err(Error::MissingParameter),
-        };
-        let (name, value) = buf.split_at(split_pos);
-
-        if size != value.len() as u32 {
-            return Err(Error::InvalidXattrSize((size, value.len())));
-        }
+        let (name, value) = split_setxattr_body(&buf, size)?;
         let name = bytes_to_cstr(name).map_err(|e| {
             debug!("fuse: bytes to cstr error: {:?}, {:?}", buf, e);
             e
@@ -771,7 +973,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn getxattr<S: BitmapSlice, W: Writer>(
+    fn getxattr<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -784,96 +986,21 @@ impl<F: FileSystem + Sync> Server<F> {
             e
         })?;
 
-        match self.fs.getxattr(ctx.context(), ctx.nodeid(), name, size) {
-            Ok(GetxattrReply::Value(val)) => {
-                if size == 0 {
-                    // A zero size asks for the length only: the kernel has no
-                    // buffer for the value and expects the needed size in a
-                    // GetxattrOut, so answer with the length instead of a
-                    // reply the kernel would reject with EINVAL.
-                    let out = GetxattrOut {
-                        size: val.len() as u32,
-                        ..Default::default()
-                    };
-                    ctx.reply_ok(Some(out), None)
-                } else if val.len() > size as usize {
-                    // The kernel reads the value straight into the `size`
-                    // bytes the caller reserved and rejects a longer reply
-                    // with EINVAL, so answer with the ERANGE the xattr
-                    // protocol defines for a buffer too small to hold the
-                    // value.
-                    ctx.reply_error(io::Error::from_raw_os_error(libc::ERANGE))
-                } else {
-                    ctx.reply_ok(None::<u8>, Some(&val))
-                }
-            }
-            Ok(GetxattrReply::Count(count)) => {
-                if size == 0 {
-                    let out = GetxattrOut {
-                        size: count,
-                        ..Default::default()
-                    };
-
-                    ctx.reply_ok(Some(out), None)
-                } else {
-                    // A nonzero size asks for the value itself, which a
-                    // count reply carries none of; the kernel would copy
-                    // the 8-byte GetxattrOut out as the value. Answer with
-                    // the EINVAL the kernel would reject that reply with.
-                    ctx.reply_error(io::Error::from_raw_os_error(libc::EINVAL))
-                }
-            }
-            Err(e) => ctx.reply_error(e),
-        }
+        let result = self.fs.getxattr(ctx.context(), ctx.nodeid(), name, size);
+        ctx.handle_xattr_result(size, result)
     }
 
-    pub(super) fn listxattr<S: BitmapSlice, W: Writer>(
+    fn listxattr<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
         let GetxattrIn { size, .. } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self.fs.listxattr(ctx.context(), ctx.nodeid(), size) {
-            Ok(ListxattrReply::Names(val)) => {
-                if size == 0 {
-                    // A zero size asks for the length only: the kernel has no
-                    // buffer for the name list and expects the needed size in
-                    // a GetxattrOut, so answer with the length instead of a
-                    // reply the kernel would reject with EINVAL.
-                    let out = GetxattrOut {
-                        size: val.len() as u32,
-                        ..Default::default()
-                    };
-                    ctx.reply_ok(Some(out), None)
-                } else if val.len() > size as usize {
-                    // Same ERANGE contract as getxattr: the kernel rejects a
-                    // name list longer than the requested size with EINVAL.
-                    ctx.reply_error(io::Error::from_raw_os_error(libc::ERANGE))
-                } else {
-                    ctx.reply_ok(None::<u8>, Some(&val))
-                }
-            }
-            Ok(ListxattrReply::Count(count)) => {
-                if size == 0 {
-                    let out = GetxattrOut {
-                        size: count,
-                        ..Default::default()
-                    };
-
-                    ctx.reply_ok(Some(out), None)
-                } else {
-                    // A nonzero size asks for the name list itself, which a
-                    // count reply carries none of; the kernel would copy the
-                    // 8-byte GetxattrOut out as the list. Answer with the
-                    // EINVAL the kernel would reject that reply with.
-                    ctx.reply_error(io::Error::from_raw_os_error(libc::EINVAL))
-                }
-            }
-            Err(e) => ctx.reply_error(e),
-        }
+        let result = self.fs.listxattr(ctx.context(), ctx.nodeid(), size);
+        ctx.handle_xattr_result(size, result)
     }
 
-    pub(super) fn removexattr<S: BitmapSlice, W: Writer>(
+    fn removexattr<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -889,10 +1016,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn flush<S: BitmapSlice, W: Writer>(
-        &self,
-        ctx: &mut SrvContext<'_, F, S, W>,
-    ) -> Result<usize> {
+    fn flush<S: BitmapSlice, W: Writer>(&self, ctx: &mut SrvContext<'_, F, S, W>) -> Result<usize> {
         let FlushIn { fh, lock_owner, .. } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self
@@ -1235,7 +1359,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn access<S: BitmapSlice, W: Writer>(
+    fn access<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -1247,6 +1371,8 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
+    /// Serves CREATE, and TMPFILE, whose request and reply look the same. The kernel names a
+    /// tmpfile "/", which `FileSystem::tmpfile()` doesn't get.
     fn create<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
@@ -1263,7 +1389,12 @@ impl<F: FileSystem + Sync> Server<F> {
         )?;
         ctx.context.supp_gid = supp_gid;
 
-        match self.fs.create(ctx.context(), ctx.nodeid(), name, args) {
+        let result = if ctx.in_header.opcode == Opcode::Tmpfile as u32 {
+            self.fs.tmpfile(ctx.context(), ctx.nodeid(), args)
+        } else {
+            self.fs.create(ctx.context(), ctx.nodeid(), name, args)
+        };
+        match result {
             Ok((entry, handle, opts, passthrough)) => {
                 let entry_out = EntryOut {
                     nodeid: entry.inode,
@@ -1391,14 +1522,27 @@ impl<F: FileSystem + Sync> Server<F> {
 
     pub(super) fn notify_reply<S: BitmapSlice, W: Writer>(
         &self,
-        _ctx: &mut SrvContext<'_, F, S, W>,
+        ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
         // NOTIFY_REPLY takes no reply. It comes under the unique number that the server picked
         // for NOTIFY_RETRIEVE, so a reply could even end another request.
-        self.fs
-            .notify_reply()
-            .map(|()| 0)
-            .map_err(Error::InvalidMessage)
+        let NotifyRetrieveIn { offset, size, .. } =
+            ctx.r.read_obj().map_err(Error::DecodeMessage)?;
+        if size as usize > ctx.r.available_bytes() {
+            return Err(Error::DecodeMessage(io::Error::from_raw_os_error(
+                libc::EINVAL,
+            )));
+        }
+        let mut data_reader = ZcReader(ctx.take_reader());
+        self.fs.notify_reply(
+            ctx.context(),
+            ctx.nodeid(),
+            ctx.unique(),
+            offset,
+            size,
+            &mut data_reader,
+        );
+        Ok(0)
     }
 
     pub(super) fn batch_forget<S: BitmapSlice, W: Writer>(
@@ -1460,10 +1604,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn lseek<S: BitmapSlice, W: Writer>(
-        &self,
-        ctx: &mut SrvContext<'_, F, S, W>,
-    ) -> Result<usize> {
+    fn lseek<S: BitmapSlice, W: Writer>(&self, ctx: &mut SrvContext<'_, F, S, W>) -> Result<usize> {
         let LseekIn {
             fh, offset, whence, ..
         } = ctx.r.read_obj().map_err(Error::DecodeMessage)?;
@@ -1481,7 +1622,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    pub(super) fn copy_file_range<S: BitmapSlice, W: Writer>(
+    fn copy_file_range<S: BitmapSlice, W: Writer>(
         &self,
         ctx: &mut SrvContext<'_, F, S, W>,
     ) -> Result<usize> {
@@ -1727,6 +1868,28 @@ impl<F: FileSystem, S: BitmapSlice, W: Writer> SrvContext<'_, F, S, W> {
                     attr_valid_nsec: timeout.subsec_nanos(),
                     dummy: 0,
                     attr: st.into(),
+                };
+                self.reply_ok(Some(out), None)
+            }
+            Err(e) => self.reply_error(e),
+        }
+    }
+
+    /// Replies to a GETXATTR or LISTXATTR whose buffer holds `size` bytes.
+    ///
+    /// `async_handle_xattr_result()` in async_io.rs has the same reply policy
+    /// with the async reply calls. Change the two together.
+    fn handle_xattr_result(
+        &mut self,
+        size: u32,
+        result: io::Result<impl Into<XattrReply>>,
+    ) -> Result<usize> {
+        match result.map(Into::into).and_then(|reply| reply.fit(size)) {
+            Ok(XattrReply::Data(data)) => self.reply_ok(None::<u8>, Some(&data)),
+            Ok(XattrReply::Size(size)) => {
+                let out = GetxattrOut {
+                    size,
+                    ..Default::default()
                 };
                 self.reply_ok(Some(out), None)
             }
@@ -2158,6 +2321,29 @@ mod tests {
         assert_eq!(out.unique, unique);
     }
 
+    #[test]
+    fn test_server_newer_opcodes_get_enosys() {
+        // SYNCFS, TMPFILE, STATX and COPY_FILE_RANGE_64 get ENOSYS unless `Opcode` names them.
+        let server = Server::new(MockFS);
+        for opcode in (50..=53).filter(|&op| matches!(Opcode::from(op), Opcode::MaxOpcode)) {
+            let header = InHeader {
+                len: (size_of::<InHeader>() + 64) as u32,
+                opcode,
+                nodeid: ROOT_ID,
+                ..Default::default()
+            };
+            let mut read_buf = [header.as_slice(), &[0u8; 64]].concat();
+            let mut write_buf = [0u8; 4096];
+            let reader = Reader::<()>::from_slice(&mut read_buf);
+            let writer = TestWriter::new(&mut write_buf);
+            let len = server.handle_message(reader, writer, None, None).unwrap();
+            assert_eq!(len, size_of::<OutHeader>(), "opcode {}", opcode);
+            let mut out = OutHeader::default();
+            out.as_mut_slice().copy_from_slice(&write_buf[..len]);
+            assert_eq!(out.error, -libc::ENOSYS, "opcode {}", opcode);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_server_init_passthrough() {
@@ -2434,6 +2620,18 @@ mod tests {
         let mut ctx = prepare_srvcontext(&mut read_buf, &mut write_buf);
 
         assert_eq!(server.forget(&mut ctx).unwrap(), 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "fusedev", target_os = "linux"))]
+    fn test_server_notify_expire_entry_needs_expire_only() {
+        let server = Server::new(MockFS);
+        let mut buf = [0u8; 64];
+        let name = CStr::from_bytes_with_nul(b"name\0").unwrap();
+        match server.notify_expire_entry(TestWriter::new(&mut buf), ROOT_ID, name) {
+            Err(Error::EncodeMessage(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOSYS)),
+            other => panic!("unexpected result: {:?}", other),
+        }
     }
 
     #[test]
@@ -2935,7 +3133,7 @@ mod tests {
 
     #[test]
     fn test_server_doesnt_reply_to_notify_reply() {
-        // MockFS fails notify_reply() with ENOSYS.
+        // The request lacks its NotifyRetrieveIn, so it fails to decode.
         let server = Server::new(MockFS);
         let header = InHeader {
             len: size_of::<InHeader>() as u32,
@@ -2952,8 +3150,77 @@ mod tests {
             None,
             None,
         );
-        assert!(matches!(res, Err(Error::InvalidMessage(_))));
+        assert!(matches!(res, Err(Error::DecodeMessage(_))));
         assert!(write_buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_server_notify_reply() {
+        use crate::api::filesystem::{Context, ZeroCopyReader};
+        use std::sync::Mutex;
+
+        type Retrieved = (u64, u64, u64, Vec<u8>);
+        #[derive(Default)]
+        struct RetrieveFs(Mutex<Vec<Retrieved>>);
+        impl FileSystem for RetrieveFs {
+            type Inode = u64;
+            type Handle = u64;
+
+            fn notify_reply(
+                &self,
+                _ctx: &Context,
+                inode: u64,
+                unique: u64,
+                offset: u64,
+                size: u32,
+                r: &mut dyn ZeroCopyReader,
+            ) {
+                let mut data = vec![0; size as usize];
+                r.read_exact(&mut data).unwrap();
+                self.0.lock().unwrap().push((inode, unique, offset, data));
+            }
+        }
+
+        let server = Server::new(RetrieveFs::default());
+        let retrieve_in = NotifyRetrieveIn {
+            offset: 4096,
+            size: 5,
+            ..Default::default()
+        };
+        let header = InHeader {
+            len: (size_of::<InHeader>() + size_of::<NotifyRetrieveIn>() + 5) as u32,
+            opcode: Opcode::NotifyReply as u32,
+            unique: 7,
+            nodeid: 10,
+            ..Default::default()
+        };
+        let mut read_buf = [header.as_slice(), retrieve_in.as_slice(), b"hello"].concat();
+        let mut write_buf = [0u8; 4096];
+        let res = server.handle_message(
+            Reader::<()>::from_slice(&mut read_buf),
+            TestWriter::new(&mut write_buf),
+            None,
+            None,
+        );
+
+        assert_eq!(res.unwrap(), 0);
+        assert!(write_buf.iter().all(|&b| b == 0));
+        assert_eq!(
+            *server.fs.0.lock().unwrap(),
+            [(10, 7, 4096, b"hello".to_vec())]
+        );
+
+        // A size past the end of the request doesn't reach the file system.
+        read_buf.pop();
+        let res = server.handle_message(
+            Reader::<()>::from_slice(&mut read_buf),
+            TestWriter::new(&mut write_buf),
+            None,
+            None,
+        );
+        assert!(matches!(res, Err(Error::DecodeMessage(_))));
+        assert!(write_buf.iter().all(|&b| b == 0));
+        assert_eq!(server.fs.0.lock().unwrap().len(), 1);
     }
 
     #[test]
