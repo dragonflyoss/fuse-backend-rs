@@ -19,7 +19,10 @@ impl AsyncFileSystem for Vfs {
         parent: <Self as FileSystem>::Inode,
         name: &CStr,
     ) -> Result<Entry> {
-        // Don't use is_safe_path_component(), allow "." and ".." for NFS export support
+        // Don't use is_safe_path_component(), allow "." and ".." for NFS export support.
+        // A dentry decoded from a file handle is named "/" and is its own parent, so the
+        // kernel (before 6.16) revalidates it by looking up "/" in itself.
+        let name = if name.to_bytes() == b"/" { DOT } else { name };
         if name.to_bytes_with_nul().contains(&SLASH_ASCII) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
@@ -701,7 +704,7 @@ mod tests {
     use fuse_backend_core::file_traits::FileReadWriteVolatile;
 
     use super::super::tests::{
-        covered_mount_root, dot_lookup_cases, mount_statx_backends, FakeFileSystemOne,
+        covered_mount_root, dot_lookup_cases, mount_statx_backends, FakeFileSystemOne, TreeFs,
     };
     use super::*;
     use crate::Vfs;
@@ -787,6 +790,30 @@ mod tests {
                 "mount covered at {path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_async_lookup_slash_on_regular_file() {
+        let ctx = Context::new();
+        let vfs = Vfs::new(VfsOptions::default());
+        vfs.mount(Box::new(TreeFs), "/").unwrap();
+
+        let dir = vfs
+            .async_lookup(&ctx, ROOT_ID.into(), &CString::new("d").unwrap())
+            .await
+            .unwrap();
+        let file = vfs
+            .async_lookup(&ctx, dir.inode.into(), &CString::new("f").unwrap())
+            .await
+            .unwrap();
+        let revalidated = vfs
+            .async_lookup(&ctx, file.inode.into(), &CString::new("/").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            (revalidated.inode, revalidated.generation),
+            (file.inode, file.generation)
+        );
     }
 
     const DIR_HANDLE: u64 = 7;

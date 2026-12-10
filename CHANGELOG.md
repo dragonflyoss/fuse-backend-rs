@@ -477,6 +477,16 @@
   that waited for a timer or for a task they spawned. After 64 requests read in a row without
   waiting, the task now waits for the new `fuse_backend_core::async_runtime::park()`, which yields
   on tokio and waits for the runtime to park on tokio-uring.
+- [376](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/376): `Vfs` answers the lookups of "." and ".." that the kernel sends with
+  `FsOptions::EXPORT_SUPPORT` with the node ids it already has. The root of a file system mounted
+  at "/" comes back as `ROOT_ID` with generation 0 instead of under a second node id. A lookup of
+  ".." at the root of a visible mount below "/" returns the parent of its mountpoint, so
+  `open_by_handle_at()` can reconnect directories whose dentries have left the cache. If another
+  mount covers that path, the lookup returns `ESTALE`. Before Linux 6.16, the kernel used a lookup
+  of "/" to revalidate disconnected dentries decoded from file handles, which could cause
+  overlayfs with `index=on` over a FUSE lower to fail with `ESTALE`. `Vfs` translates that lookup
+  to ".". This only works if the backend supports looking up "." on the inode itself, including
+  on regular files.
 - [328](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/328): The servers answer a request that fails before it gets a reply. A malformed
   request (a short body, a name without its NUL, a size that disagrees with the body) gets
   `EINVAL`, and a failure of the server itself, such as remapping the ids, gets `EIO`. Most early
