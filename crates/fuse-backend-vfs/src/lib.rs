@@ -70,6 +70,12 @@ pub type VfsIndex = u8;
 // VfsIndex is type of 'u8', so maximum 256 entries.
 const MAX_VFS_INDEX: usize = 256;
 
+// The name `lookup()` answers a lookup of "/" with: the inode itself.
+const DOT: &CStr = match CStr::from_bytes_with_nul(b".\0") {
+    Ok(dot) => dot,
+    Err(_) => unreachable!(),
+};
+
 /// Data struct to store inode number for the VFS filesystem.
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub struct VfsInode(u64);
@@ -2121,6 +2127,9 @@ mod tests {
             (d.0, "..", root),
             (e.0, ".", e),
             (e.0, "..", d),
+            (root.0, "/", root),
+            (d.0, "/", d),
+            (e.0, "/", e),
         ];
         (vfs, cases)
     }
@@ -2140,6 +2149,13 @@ mod tests {
                 );
             }
         }
+
+        // Only a name that is exactly "/" stands for the inode itself.
+        let (vfs, cases) = dot_lookup_cases("/sub");
+        let err = vfs
+            .lookup(&ctx, cases[2].0.into(), &CString::new("a/b").unwrap())
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 
         // A lookup of the root reports the `st_ino` that `getattr()` does.
         let (vfs, _) = dot_lookup_cases("/");

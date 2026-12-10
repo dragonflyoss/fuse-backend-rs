@@ -141,7 +141,10 @@ impl FileSystem for Vfs {
     }
 
     fn lookup(&self, ctx: &Context, parent: VfsInode, name: &CStr) -> Result<Entry> {
-        // Don't use is_safe_path_component(), allow "." and ".." for NFS export support
+        // Don't use is_safe_path_component(), allow "." and ".." for NFS export support.
+        // A dentry decoded from a file handle is named "/" and is its own parent, so the
+        // kernel (before 6.16) revalidates it by looking up "/" in itself.
+        let name = if name.to_bytes() == b"/" { DOT } else { name };
         if name.to_bytes_with_nul().contains(&SLASH_ASCII) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
