@@ -97,7 +97,8 @@
   mount. The kernel offers it only to a server that opened `/dev/fuse` with
   `CAP_SYS_ADMIN`. A file system asks for it by returning `FsOptions::HAS_SYNCFS`
   from `init()`, `Vfs` through `VfsOptions::out_opts`, and `PassthroughFs`
-  through the new `Config::syncfs`. None of them asks by default.
+  through `Config::allow_syncfs`, the same opt-in that serves `FUSE_SYNCFS`.
+  None of them asks by default.
 - [344](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/344): Handle `FUSE_SYNCFS` (protocol 7.34), which virtiofs sends
   when the guest syncs the file system. Since Linux 6.18 fuseblk mounts send it
   too. The new `FileSystem::syncfs()` defaults to `ENOSYS`, after which the

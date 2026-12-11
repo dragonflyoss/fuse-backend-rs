@@ -1732,11 +1732,11 @@ mod tests {
     #[test]
     fn test_init_gates_has_syncfs() {
         let tmpdir = TempDir::new().expect("Cannot create temporary directory.");
-        for syncfs in [false, true] {
+        for allow_syncfs in [false, true] {
             let fs_cfg = Config {
                 do_import: false,
                 root_dir: tmpdir.as_path().to_string_lossy().to_string(),
-                syncfs,
+                allow_syncfs,
                 ..Default::default()
             };
             let fs = PassthroughFs::<()>::new(fs_cfg).unwrap();
@@ -1747,8 +1747,8 @@ mod tests {
                 let opts = fs.init(capable).unwrap();
                 assert_eq!(
                     opts.contains(FsOptions::HAS_SYNCFS),
-                    syncfs && offered,
-                    "syncfs {syncfs}, offered {offered}"
+                    allow_syncfs && offered,
+                    "allow_syncfs {allow_syncfs}, offered {offered}"
                 );
             }
         }

@@ -240,17 +240,14 @@ pub struct Config {
     /// the kernel stops sending `FUSE_SYNCFS`, unless another backend under
     /// the same `Vfs` serves it.
     ///
+    /// When this is on, `init()` also asks for `FsOptions::HAS_SYNCFS` (protocol 7.47,
+    /// Linux 7.4), so that `syncfs(2)` and `sync(2)` of a `/dev/fuse` mount reach the
+    /// server too; the kernel offers the flag only to a server that opened `/dev/fuse`
+    /// with `CAP_SYS_ADMIN`. Behind a `Vfs` the flag comes from `VfsOptions::out_opts`
+    /// instead.
+    ///
     /// The default is `false`.
     pub allow_syncfs: bool,
-
-    /// Whether to ask for `FsOptions::HAS_SYNCFS`, so that `syncfs(2)` and `sync(2)` of the
-    /// mount sync the host file system that holds `root_dir`. Once it is negotiated, every
-    /// `sync(2)` on the system waits for the server.
-    ///
-    /// Behind a `Vfs` the flag comes from `VfsOptions::out_opts` instead.
-    ///
-    /// The default value for this option is `false`.
-    pub syncfs: bool,
 }
 
 impl Default for Config {
@@ -279,7 +276,6 @@ impl Default for Config {
             uring_zero_copy: false,
             allow_idmap: false,
             allow_syncfs: false,
-            syncfs: false,
         }
     }
 }

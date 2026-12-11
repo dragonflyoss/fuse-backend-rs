@@ -105,7 +105,7 @@ mod fusedev_tests {
         for asked in [false, true] {
             let fs = PassthroughFs::<()>::new(Config {
                 root_dir: source.as_path().to_string_lossy().to_string(),
-                syncfs: asked,
+                allow_syncfs: asked,
                 ..Default::default()
             })
             .unwrap();

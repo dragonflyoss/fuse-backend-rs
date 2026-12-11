@@ -815,7 +815,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
             opts |= capable & FsOptions::ALLOW_IDMAP;
         }
 
-        if self.cfg.syncfs {
+        if self.cfg.allow_syncfs {
             opts |= capable & FsOptions::HAS_SYNCFS;
         }
 
