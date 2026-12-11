@@ -10,7 +10,6 @@ mod dropped_io {
     use std::future::Future;
     use std::io::Write;
     use std::os::unix::io::{AsRawFd, RawFd};
-    use std::os::unix::process::ExitStatusExt;
     use std::pin::Pin;
     use std::process::ExitStatus;
     use std::sync::Arc;
@@ -107,13 +106,13 @@ mod dropped_io {
         File::async_open("/dev/null", false, false).await.unwrap();
     }
 
-    /// A copy that waits in the kernel and is dropped must not let the kernel write into
-    /// the reused buffer later, so the drop aborts the process.
+    /// A READ-reply copy that waits in the kernel and is dropped must not let the kernel
+    /// write into the reused reply buffer. The reply reads into a buffer the IO owns, so
+    /// the drop is safe: the runtime keeps that buffer until the kernel is done with it,
+    /// and the borrowed reply buffer is never touched.
     #[test]
     fn copy() {
-        let aborted =
-            |status: ExitStatus| assert_eq!(status.signal(), Some(libc::SIGABRT), "child {status}");
-        if !in_child("copy", aborted) {
+        if !in_child("copy", exited) {
             return;
         }
         let (rx, tx) = nix::unistd::pipe().unwrap();
@@ -285,24 +284,27 @@ mod dropped_io {
         task.leaked_requests()
     }
 
-    /// A `FuseDevTask` dropped while a handler's copy into its request buffer is in
-    /// flight must leak that request instead of aborting or letting the kernel write
-    /// into freed memory.
+    /// A `FuseDevTask` dropped while a handler's READ-reply copy is in flight must
+    /// neither abort nor let the kernel write into freed memory. The copy reads into a
+    /// buffer the IO owns, so the IO never borrows the request buffer and the task can
+    /// reuse it without leaking the request.
     #[test]
     fn busy_task() {
         if !in_child("busy_task", exited) {
             return;
         }
-        assert_eq!(drop_task_with_copy(false), 1);
+        assert_eq!(drop_task_with_copy(false), 0);
     }
 
-    /// A request whose handler forgets its copy completes while the copy is in flight,
-    /// so the task must leak its buffer instead of reusing it.
+    /// A request whose handler forgets its READ-reply copy completes while the copy is
+    /// in flight. The copy reads into a buffer the IO owns, so forgetting it leaks only
+    /// that owned buffer, which stays valid for the kernel, not the request buffer, and
+    /// the task can reuse the request without leaking it.
     #[test]
     fn forgotten_copy() {
         if !in_child("forgotten_copy", exited) {
             return;
         }
-        assert_eq!(drop_task_with_copy(true), 1);
+        assert_eq!(drop_task_with_copy(true), 0);
     }
 }
