@@ -170,7 +170,10 @@ impl FileSystem for Vfs {
     }
 
     fn lookup(&self, ctx: &Context, parent: VfsInode, name: &CStr) -> Result<Entry> {
-        // Don't use is_safe_path_component(), allow "." and ".." for NFS export support
+        // Don't use is_safe_path_component(), allow "." and ".." for NFS export support.
+        // A dentry decoded from a file handle is named "/" and is its own parent, so the
+        // kernel (before 6.16) revalidates it by looking up "/" in itself.
+        let name = if name.to_bytes() == b"/" { DOT } else { name };
         if name.to_bytes_with_nul().contains(&SLASH_ASCII) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
@@ -178,10 +181,13 @@ impl FileSystem for Vfs {
         match self.get_real_rootfs(parent)? {
             (Left(fs), idata) => self.lookup_pseudo(fs, idata, ctx, name),
             (Right(fs), idata) => {
+                if let Some(entry) = self.lookup_mount_root_parent(ctx, idata, name) {
+                    return entry;
+                }
                 // parent is in an underlying rootfs
                 let entry = fs.lookup(ctx, idata.ino(), name)?;
                 // lookup success, hash it to a real fuse inode
-                self.convert_backend_entry(idata, entry)
+                self.convert_lookup_entry(idata, entry)
             }
         }
     }
