@@ -30,7 +30,7 @@ impl Vfs {
         &self,
         inode_in: VfsInode,
         inode_out: VfsInode,
-    ) -> Result<(ArcBackFs, VfsInode, VfsInode)> {
+    ) -> Result<(MountedFs, VfsInode, VfsInode)> {
         // The pseudo fs has only directories, and the kernel never copies those.
         let (Right(fs), idata_in) = self.get_real_rootfs(inode_in)? else {
             return Err(Error::from_raw_os_error(libc::EISDIR));
@@ -46,7 +46,7 @@ impl Vfs {
     }
 
     /// The backend that serves an LSEEK of `inode`, with the inode in it.
-    pub(super) fn lseek_fs(&self, inode: VfsInode) -> Result<(ArcBackFs, VfsInode)> {
+    pub(super) fn lseek_fs(&self, inode: VfsInode) -> Result<(MountedFs, VfsInode)> {
         // With the writeback cache, written data can sit in the kernel's page cache, and the
         // kernel doesn't write it back before LSEEK, so the file system would report a hole
         // there. On ENOSYS the kernel seeks with its own file size instead.
@@ -207,6 +207,7 @@ impl FileSystem for Vfs {
             for fs in superblocks.iter().flatten() {
                 fs.init(n_opts.out_opts)?;
             }
+            self.manage_submounts.store(true, Ordering::Release);
             self.initialized.store(true, Ordering::Release);
         }
 
@@ -237,7 +238,7 @@ impl FileSystem for Vfs {
                 // parent is in an underlying rootfs
                 let entry = fs.lookup(ctx, idata.ino(), name)?;
                 // lookup success, hash it to a real fuse inode
-                self.convert_backend_entry(idata, entry)
+                self.convert_backend_entry(&fs, entry)
             }
         }
     }
@@ -340,7 +341,7 @@ impl FileSystem for Vfs {
             (Left(fs), idata) => fs.symlink(&ctx, linkname, idata.ino(), name),
             (Right(fs), idata) => fs
                 .symlink(&ctx, linkname, idata.ino(), name)
-                .and_then(|e| self.convert_backend_entry(idata, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         }
     }
 
@@ -361,7 +362,7 @@ impl FileSystem for Vfs {
             (Left(fs), idata) => fs.mknod(&ctx, idata.ino(), name, mode, rdev, umask),
             (Right(fs), idata) => fs
                 .mknod(&ctx, idata.ino(), name, mode, rdev, umask)
-                .and_then(|e| self.convert_backend_entry(idata, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         }
     }
 
@@ -381,7 +382,7 @@ impl FileSystem for Vfs {
             (Left(fs), idata) => fs.mkdir(&ctx, idata.ino(), name, mode, umask),
             (Right(fs), idata) => fs
                 .mkdir(&ctx, idata.ino(), name, mode, umask)
-                .and_then(|e| self.convert_backend_entry(idata, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         }
     }
 
@@ -453,7 +454,7 @@ impl FileSystem for Vfs {
             Left(fs) => fs.link(ctx, idata_old.ino(), idata_new.ino(), newname),
             Right(fs) => fs
                 .link(ctx, idata_old.ino(), idata_new.ino(), newname)
-                .and_then(|e| self.convert_backend_entry(idata_new, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         };
         link_result(result)
     }
@@ -487,12 +488,9 @@ impl FileSystem for Vfs {
 
         match self.get_real_rootfs(parent)? {
             (Left(fs), idata) => fs.create(&ctx, idata.ino(), name, args),
-            (Right(fs), idata) => {
-                fs.create(&ctx, idata.ino(), name, args)
-                    .and_then(|(a, b, c, d)| {
-                        self.convert_backend_entry(idata, a).map(|a| (a, b, c, d))
-                    })
-            }
+            (Right(fs), idata) => fs
+                .create(&ctx, idata.ino(), name, args)
+                .and_then(|(a, b, c, d)| self.convert_backend_entry(&fs, a).map(|a| (a, b, c, d))),
         }
     }
 
@@ -508,9 +506,7 @@ impl FileSystem for Vfs {
             (Left(fs), idata) => fs.tmpfile(&ctx, idata.ino(), args),
             (Right(fs), idata) => fs
                 .tmpfile(&ctx, idata.ino(), args)
-                .and_then(|(a, b, c, d)| {
-                    self.convert_backend_entry(idata, a).map(|a| (a, b, c, d))
-                }),
+                .and_then(|(a, b, c, d)| self.convert_backend_entry(&fs, a).map(|a| (a, b, c, d))),
         }
         .map_err(tmpfile_error)
     }
@@ -787,7 +783,7 @@ impl FileSystem for Vfs {
                 size,
                 offset,
                 &mut |mut dir_entry, entry| {
-                    let entry = self.convert_backend_entry(idata, entry)?;
+                    let entry = self.convert_backend_entry(&fs, entry)?;
                     dir_entry.ino = entry.inode;
                     add_entry(dir_entry, entry)
                 },

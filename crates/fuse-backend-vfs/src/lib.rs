@@ -59,9 +59,9 @@ pub use fuse_backend_core::api::filesystem::{
 const VFS_INDEX_SHIFT: u8 = 56;
 const VFS_PSEUDO_FS_IDX: VfsIndex = 0;
 
-type ArcBackFs = Arc<BackFileSystem>;
-type ArcSuperBlock = ArcSwap<Vec<Option<Arc<BackFileSystem>>>>;
-type VfsEitherFs<'a> = Either<&'a PseudoFs, ArcBackFs>;
+type MountedFs = Arc<MountPointData>;
+type ArcSuperBlock = ArcSwap<Vec<Option<MountedFs>>>;
+type VfsEitherFs<'a> = Either<&'a PseudoFs, MountedFs>;
 
 type VfsHandle = u64;
 /// Vfs backend file system index
@@ -205,10 +205,29 @@ enum Either<A, B> {
 use Either::*;
 
 struct MountPointData {
+    fs: Arc<BackFileSystem>,
     fs_idx: VfsIndex,
     ino: u64,
+    is_submount: bool,
     root_entry: Entry,
+    generation: u64,
+    id_mapping: Option<(u32, u32, u32)>,
     _path: String,
+}
+
+impl Deref for MountPointData {
+    type Target = BackFileSystem;
+
+    fn deref(&self) -> &Self::Target {
+        self.fs.as_ref()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryLocation {
+    Ordinary,
+    SubmountBoundary,
+    SubmountRootFromInside,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -229,6 +248,10 @@ pub struct VfsOptions {
     ///
     /// The default set leaves out `FsOptions::HAS_SYNCFS`, because once it is negotiated every
     /// `sync(2)` on the system waits for the server. Add it to have `syncfs(2)` reach the mounts.
+    ///
+    /// On a fresh connection, negotiate `FsOptions::SUBMOUNTS` to mark mount points below
+    /// `/` with `ATTR_SUBMOUNT`, so each gets its own `st_dev`. Only virtio-fs offers this
+    /// capability, since Linux 5.10. Live restore preserves the connection's reply policy.
     pub out_opts: FsOptions,
     /// Declaration of ID mapping, in the format (internal ID, external ID, range).
     /// For example, (0, 1, 65536) represents mapping the external UID/GID range of `1~65536`
@@ -326,12 +349,14 @@ pub struct Vfs {
     next_super: AtomicU8,
     root: PseudoFs,
     // mountpoints maps from pseudo fs inode to mounted fs mountpoint data
-    mountpoints: ArcSwap<HashMap<u64, Arc<MountPointData>>>,
+    mountpoints: ArcSwap<HashMap<u64, MountedFs>>,
     // superblocks keeps track of all mounted file systems
     superblocks: ArcSuperBlock,
     // per-mount id_mapping, indexed by fs_idx (parallel to superblocks)
     mount_id_mappings: ArcSwap<Vec<Option<(u32, u32, u32)>>>,
     opts: ArcSwap<VfsOptions>,
+    // Fresh INIT enables VFS submount handling. Old restored connections keep legacy replies.
+    manage_submounts: AtomicBool,
     initialized: AtomicBool,
     lock: Mutex<()>,
     // Each mount's FUSE generation, by fs index. A reused index gets a new one, so the kernel
@@ -363,6 +388,7 @@ impl Vfs {
                 opts.pseudo_dir_gid,
             ),
             opts: ArcSwap::new(Arc::new(opts)),
+            manage_submounts: AtomicBool::new(false),
             lock: Mutex::new(()),
             generations: (0..MAX_VFS_INDEX).map(|_| AtomicU32::new(0)).collect(),
             next_generation: AtomicU32::new(1),
@@ -394,7 +420,7 @@ impl Vfs {
     fn insert_mount_locked(
         &self,
         fs: BackFileSystem,
-        mut entry: Entry,
+        entry: Entry,
         fs_idx: VfsIndex,
         path: &str,
     ) -> Result<()> {
@@ -405,23 +431,28 @@ impl Vfs {
         let mut mountpoints = self.mountpoints.load().deref().deref().clone();
         let inode = self.root.mount(path)?;
         let real_root_ino = entry.inode;
-
-        self.convert_entry(fs_idx, entry.inode, &mut entry)?;
+        // Store the entry as the file system returned it, and only check that its inode fits.
+        // mount_root_entry() converts it for each reply.
+        self.convert_inode(fs_idx, real_root_ino)?;
 
         // Over mount would invalidate previous superblock inodes.
         if let Some(mnt) = mountpoints.get(&inode) {
             superblocks[mnt.fs_idx as usize] = None;
         }
-        superblocks[fs_idx as usize] = Some(Arc::new(fs));
-        self.superblocks.store(Arc::new(superblocks));
-        trace!("fs_idx {} inode {}", fs_idx, inode);
-
         let mountpoint = Arc::new(MountPointData {
+            fs: Arc::new(fs),
             fs_idx,
             ino: real_root_ino,
+            is_submount: inode != ROOT_ID,
             root_entry: entry,
+            // Entry replies may outlive the slot's ownership by this mount.
+            generation: self.generation(fs_idx),
+            id_mapping: self.get_effective_id_mapping(fs_idx),
             _path: path.to_string(),
         });
+        superblocks[fs_idx as usize] = Some(mountpoint.clone());
+        self.superblocks.store(Arc::new(superblocks));
+        trace!("fs_idx {} inode {}", fs_idx, inode);
         mountpoints.insert(inode, mountpoint);
         self.mountpoints.store(Arc::new(mountpoints));
 
@@ -460,8 +491,8 @@ impl Vfs {
             })?;
         }
         let index = self.allocate_fs_idx().map_err(VfsError::FsIndex)?;
-        // Store per-mount id_mapping before insert_mount_locked so that
-        // convert_entry during insertion can use it.
+        // Store the per-mount id_mapping before insert_mount_locked() publishes the
+        // mount, so that no reply about it goes out unmapped.
         if id_mapping.is_some() {
             let mut mappings = self.mount_id_mappings.load().deref().deref().clone();
             mappings[index as usize] = id_mapping;
@@ -557,10 +588,7 @@ impl Vfs {
         };
 
         if let Some(mnt) = self.mountpoints.load().get(&inode) {
-            let fs = self
-                .get_fs_by_idx(mnt.fs_idx)
-                .map_err(|e| VfsError::NotFound(format!("fs index {}, {:?}", mnt.fs_idx, e)))?;
-            Ok(Some((fs, mnt.fs_idx)))
+            Ok(Some((mnt.fs.clone(), mnt.fs_idx)))
         } else {
             // Pseudo fs dir inode exists, but that no backend is ever mounted
             // is a normal case.
@@ -623,10 +651,8 @@ impl Vfs {
         }
     }
 
-    /// The FUSE generation of the entries `fs_idx`'s file system returns: its mount's, or 0 for
-    /// the pseudo file system. Every reply about a node id must carry the same generation, or the
-    /// kernel marks the inode bad (`fuse_stale_inode()`), so all of them go through
-    /// `convert_entry()`.
+    /// The ordinary generation recorded for a slot. Read it when installing the mount, not
+    /// when replying: the slot may have been reused while the request was running.
     fn generation(&self, fs_idx: VfsIndex) -> u64 {
         if fs_idx == VFS_PSEUDO_FS_IDX {
             0
@@ -635,19 +661,74 @@ impl Vfs {
         }
     }
 
-    fn convert_entry(&self, fs_idx: VfsIndex, inode: u64, entry: &mut Entry) -> Result<Entry> {
-        self.convert_inode(fs_idx, inode).map(|ino| {
+    fn convert_entry(
+        &self,
+        fs_idx: VfsIndex,
+        entry: &mut Entry,
+        generation: u64,
+        id_mapping: Option<(u32, u32, u32)>,
+        location: EntryLocation,
+    ) -> Result<Entry> {
+        self.convert_inode(fs_idx, entry.inode).map(|ino| {
             entry.inode = ino;
             entry.attr.st_ino = ino;
             // A negative entry (inode 0) names no inode, so it carries no generation.
-            entry.generation = if ino == 0 { 0 } else { self.generation(fs_idx) };
+            entry.generation = if ino == 0 { 0 } else { generation };
             // If id_mapping is enabled, map the internal ID to the external ID.
-            if let Some((internal_id, external_id, range)) = self.get_effective_id_mapping(fs_idx) {
+            if let Some((internal_id, external_id, range)) = id_mapping {
                 entry.attr.st_uid = remap_id(entry.attr.st_uid, internal_id, external_id, range);
                 entry.attr.st_gid = remap_id(entry.attr.st_gid, internal_id, external_id, range);
             }
+            self.submount_entry(entry, location);
             *entry
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn submount_entry(&self, entry: &mut Entry, location: EntryLocation) {
+        if location == EntryLocation::Ordinary && entry.attr_flags & ATTR_SUBMOUNT == 0 {
+            return;
+        }
+        // A live connection from before VFS submount handling keeps the flags and generations
+        // the old daemon sent, even if its INIT reply included SUBMOUNTS.
+        if !self.manage_submounts.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.opts.load().out_opts.contains(FsOptions::SUBMOUNTS) {
+            // Linux can act on the flag whenever it offers SUBMOUNTS, even without negotiation.
+            entry.attr_flags &= !ATTR_SUBMOUNT;
+            return;
+        }
+
+        // Linux installs both the automount point and its root with generation 0. An interior
+        // reply naming that root must agree without marking another crossing.
+        entry.generation = 0;
+        match location {
+            EntryLocation::SubmountBoundary => entry.attr_flags |= ATTR_SUBMOUNT,
+            EntryLocation::SubmountRootFromInside => entry.attr_flags &= !ATTR_SUBMOUNT,
+            EntryLocation::Ordinary => (),
+        }
+    }
+
+    /// macFUSE has no submounts, and its `fuse_attr.flags` holds chflags(2) flags.
+    #[cfg(target_os = "macos")]
+    fn submount_entry(&self, _entry: &mut Entry, _location: EntryLocation) {}
+
+    /// Convert the selected mount's root entry for a reply across its boundary.
+    fn mount_root_entry(&self, mnt: &MountPointData) -> Result<Entry> {
+        let mut entry = mnt.root_entry;
+        let location = if mnt.is_submount {
+            EntryLocation::SubmountBoundary
+        } else {
+            EntryLocation::Ordinary
+        };
+        self.convert_entry(
+            mnt.fs_idx,
+            &mut entry,
+            mnt.generation,
+            mnt.id_mapping,
+            location,
+        )
     }
 
     /// If id_mapping is enabled, remap the uid/gid in attributes.
@@ -702,8 +783,19 @@ impl Vfs {
 
     /// Convert an entry returned by a backend filesystem of the given mount
     /// so it can be passed back to the FUSE client.
-    fn convert_backend_entry(&self, idata: VfsInode, mut entry: Entry) -> Result<Entry> {
-        self.convert_entry(idata.fs_idx(), entry.inode, &mut entry)
+    fn convert_backend_entry(&self, mnt: &MountPointData, mut entry: Entry) -> Result<Entry> {
+        let location = if mnt.is_submount && entry.inode != 0 && entry.inode == mnt.ino {
+            EntryLocation::SubmountRootFromInside
+        } else {
+            EntryLocation::Ordinary
+        };
+        self.convert_entry(
+            mnt.fs_idx,
+            &mut entry,
+            mnt.generation,
+            mnt.id_mapping,
+            location,
+        )
     }
 
     /// If a mapping is configured, remap the uid/gid in a request context
@@ -798,7 +890,7 @@ impl Vfs {
         Err(Error::other("vfs maximum mountpoints reached"))
     }
 
-    fn get_fs_by_idx(&self, fs_idx: VfsIndex) -> Result<Arc<BackFileSystem>> {
+    fn get_fs_by_idx(&self, fs_idx: VfsIndex) -> Result<MountedFs> {
         let superblocks = self.superblocks.load();
 
         if let Some(fs) = &superblocks[fs_idx as usize] {
@@ -812,8 +904,12 @@ impl Vfs {
         if inode.is_pseudo_fs() {
             // ROOT_ID is special, we need to check if we have a mountpoint on the vfs root
             if inode.ino() == ROOT_ID {
-                if let Some(mnt) = self.mountpoints.load().get(&inode.ino()).cloned() {
+                if let Some(mnt) = self.mountpoints.load().get(&inode.ino()) {
+                    // An overmount can retire the slot before replacing the mountpoint record.
                     let fs = self.get_fs_by_idx(mnt.fs_idx)?;
+                    if !Arc::ptr_eq(&fs, mnt) {
+                        return Err(Error::from_raw_os_error(libc::ENOENT));
+                    }
                     return Ok((Right(fs), VfsInode::new(mnt.fs_idx, mnt.ino)));
                 }
             }
@@ -854,8 +950,7 @@ impl Vfs {
         match self.mountpoints.load().get(&entry.inode) {
             Some(mnt) => {
                 // cross mountpoint, return mount root entry
-                entry = mnt.root_entry;
-                self.convert_entry(mnt.fs_idx, mnt.ino, &mut entry)?;
+                entry = self.mount_root_entry(mnt)?;
                 trace!(
                     "vfs lookup cross mountpoint, return new mount fs_idx {} inode 0x{:x} fuse inode 0x{:x}, attr inode 0x{:x}",
                     mnt.fs_idx,
@@ -865,7 +960,13 @@ impl Vfs {
                 );
                 Ok(entry)
             }
-            None => self.convert_entry(idata.fs_idx(), entry.inode, &mut entry),
+            None => self.convert_entry(
+                idata.fs_idx(),
+                &mut entry,
+                0,
+                self.get_effective_id_mapping(idata.fs_idx()),
+                EntryLocation::Ordinary,
+            ),
         }
     }
 
@@ -925,8 +1026,8 @@ impl Vfs {
                 match self.mountpoints.load().get(&dir_entry.ino) {
                     Some(mnt) => {
                         // cross mountpoint, return mount root entry
-                        dir_entry.ino = self.convert_inode(mnt.fs_idx, mnt.ino)?;
-                        entry = mnt.root_entry;
+                        entry = self.mount_root_entry(mnt)?;
+                        dir_entry.ino = entry.inode;
                     }
                     None => {
                         dir_entry.ino = self.convert_inode(idata.fs_idx(), dir_entry.ino)?;
@@ -972,6 +1073,8 @@ pub mod persist {
     /// Version 3 adds each mount's FUSE generation, so a restored mount replies with the
     /// generation the kernel already holds for its inodes. Older snapshots restore every
     /// mount with generation 0, which is what their daemons replied with.
+    /// Version 4 records whether VFS applies submount handling to replies. Older snapshots
+    /// keep legacy replies regardless of the negotiated capabilities.
     #[derive(Versionize, Debug)]
     struct VfsState {
         /// Vfs options
@@ -989,6 +1092,9 @@ pub mod persist {
         /// the generation of the next mount (version >= 3)
         #[version(start = 3, default_fn = "default_next_generation")]
         next_generation: u32,
+        /// Apply VFS submount handling (version >= 4; defaults to false for older snapshots).
+        #[version(start = 4)]
+        manage_submounts: bool,
     }
 
     impl VfsState {
@@ -1081,6 +1187,10 @@ pub mod persist {
             version_map
                 .new_version()
                 .set_type_version(VfsState::type_id(), 3);
+            // Root version 4: VfsState records the submount reply policy.
+            version_map
+                .new_version()
+                .set_type_version(VfsState::type_id(), 4);
 
             // more versions for the future
 
@@ -1190,6 +1300,7 @@ pub mod persist {
                     .map(|g| g.load(Ordering::Acquire))
                     .collect(),
                 next_generation: self.next_generation.load(Ordering::Relaxed),
+                manage_submounts: self.manage_submounts.load(Ordering::Acquire),
             };
 
             let vm = Vfs::get_version_map();
@@ -1213,6 +1324,8 @@ pub mod persist {
                     })?
                     .0;
             let opts = VfsOptions::restore(&state.options, &self.opts.load())?;
+            self.manage_submounts
+                .store(state.manage_submounts, Ordering::Release);
             self.initialized
                 .store(!opts.in_opts.is_empty(), Ordering::Release);
             self.opts.store(Arc::new(opts));
@@ -1299,6 +1412,9 @@ pub mod persist {
         fn test_vfs_save_restore_mount_id_mappings() {
             use crate::tests::{FakeFileSystemOne, FakeFileSystemTwo};
             use crate::{Vfs, VfsOptions};
+            use fuse_backend_core::abi::fuse_abi::ROOT_ID;
+            use fuse_backend_core::api::filesystem::{Context, FileSystem};
+            use std::ffi::CString;
 
             let vfs = &Vfs::new(VfsOptions::default());
             let idx1 = vfs
@@ -1323,6 +1439,20 @@ pub mod persist {
             );
             // No per-mount mapping and no global mapping -> remapping disabled.
             assert_eq!(restored_vfs.get_effective_id_mapping(idx2), None);
+
+            restored_vfs
+                .restore_mount(Box::new(FakeFileSystemOne {}), idx1, "/a")
+                .unwrap();
+            restored_vfs
+                .restore_mount(Box::new(FakeFileSystemTwo {}), idx2, "/b")
+                .unwrap();
+            for (name, owner) in [("a", 100000), ("b", 0)] {
+                let name = CString::new(name).unwrap();
+                let entry = restored_vfs
+                    .lookup(&Context::new(), ROOT_ID.into(), &name)
+                    .unwrap();
+                assert_eq!((entry.attr.st_uid, entry.attr.st_gid), (owner, owner));
+            }
         }
 
         // After a live upgrade the kernel still holds the old daemon's inodes. A restored mount
@@ -1369,6 +1499,83 @@ pub mod persist {
             assert_ne!(generation, vfs.generation(idx2));
         }
 
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[test]
+        fn test_vfs_restore_preserves_submount_reply_policy() {
+            use super::{Snapshot, VfsState};
+            use crate::tests::ExportFs;
+            use crate::{Vfs, VfsOptions};
+            use fuse_backend_core::abi::fuse_abi::{
+                FsOptions, ATTR_SUBMOUNT, FUSE_ATTR_DAX, ROOT_ID,
+            };
+            use fuse_backend_core::api::filesystem::{Context, FileSystem};
+            use std::ffi::CString;
+
+            let options = VfsOptions {
+                out_opts: FsOptions::SUBMOUNTS | FsOptions::EXPORT_SUPPORT,
+                ..Default::default()
+            };
+            let vfs = Vfs::new(options);
+            let idx = vfs.mount(Box::new(ExportFs::default()), "/x").unwrap();
+            assert_eq!(vfs.init(options.out_opts).unwrap(), options.out_opts);
+            let generation = vfs.generation(idx);
+            assert_ne!(generation, 0);
+
+            let mut current = vfs.save_to_bytes().unwrap();
+            let (state, _): (VfsState, _) = Snapshot::load(
+                &mut current.as_slice(),
+                current.len(),
+                Vfs::get_version_map(),
+            )
+            .unwrap();
+            // Version 3 can record negotiated SUBMOUNTS but cannot record VFS reply behavior.
+            let mut legacy = Vec::new();
+            Snapshot::new(Vfs::get_version_map(), 3)
+                .save(&mut legacy, &state)
+                .unwrap();
+
+            let restore = |buf: &mut Vec<u8>| {
+                let restored = Vfs::default();
+                restored.restore_from_bytes(buf).unwrap();
+                assert_eq!(restored.options().out_opts, options.out_opts);
+                restored
+                    .restore_mount(Box::new(ExportFs::default()), idx, "/x")
+                    .unwrap();
+                restored
+            };
+            let ctx = Context::new();
+            let lookup = |vfs: &Vfs, parent, name| {
+                vfs.lookup(&ctx, parent, &CString::new(name).unwrap())
+                    .unwrap()
+            };
+            for (snapshot, synthetic) in [(&mut legacy, false), (&mut current, true)] {
+                let restored = restore(snapshot);
+                // Re-saving a legacy connection must not activate the new policy either.
+                let round_trip = restore(&mut restored.save_to_bytes().unwrap());
+                let expected_generation = if synthetic { 0 } else { generation };
+                for vfs in [&restored, &round_trip] {
+                    let root = lookup(vfs, ROOT_ID.into(), "x");
+                    let expected_flags = if synthetic { ATTR_SUBMOUNT } else { 0 };
+                    assert_eq!(root.generation, expected_generation);
+                    assert_eq!(root.attr_flags, expected_flags);
+
+                    let child = lookup(vfs, root.inode.into(), "child");
+                    let parent = lookup(vfs, child.inode.into(), "..");
+                    assert_eq!(parent.inode, root.inode);
+                    assert_eq!(parent.generation, expected_generation);
+                    assert_eq!(parent.attr_flags, FUSE_ATTR_DAX);
+
+                    // The old daemon passed backend-supplied flags through unchanged.
+                    let dot = lookup(vfs, root.inode.into(), ".");
+                    let dot_flags = FUSE_ATTR_DAX | if synthetic { 0 } else { ATTR_SUBMOUNT };
+                    assert_eq!(
+                        (dot.generation, dot.attr_flags),
+                        (expected_generation, dot_flags)
+                    );
+                }
+            }
+        }
+
         // Snapshots written by the old (root version 1) format, which has no
         // mount_id_mappings, must still load: mappings default to `None`.
         #[test]
@@ -1402,6 +1609,7 @@ pub mod persist {
                 mount_id_mappings: Vec::new(),
                 generations: Vec::new(),
                 next_generation: 0,
+                manage_submounts: false,
             };
             let mut vm = VersionMap::new();
             vm.set_type_version(VfsState::type_id(), 1)
@@ -1864,7 +2072,8 @@ mod tests {
         entry.attr.st_uid = 100000;
         entry.attr.st_gid = 165535;
 
-        vfs.convert_entry(0, 1, &mut entry).unwrap();
+        vfs.convert_entry(0, &mut entry, 0, vfs.id_mapping, EntryLocation::Ordinary)
+            .unwrap();
         // internal 100000 -> external 0, last in range 165535 -> 65535
         assert_eq!(entry.attr.st_uid, 0);
         assert_eq!(entry.attr.st_gid, 65535);
@@ -1872,9 +2081,28 @@ mod tests {
         // ID outside the mapped range is left untouched.
         entry.attr.st_uid = 65536;
         entry.attr.st_gid = 65536;
-        vfs.convert_entry(0, 1, &mut entry).unwrap();
+        vfs.convert_entry(0, &mut entry, 0, vfs.id_mapping, EntryLocation::Ordinary)
+            .unwrap();
         assert_eq!(entry.attr.st_uid, 65536);
         assert_eq!(entry.attr.st_gid, 65536);
+    }
+
+    #[test]
+    fn test_mount_root_is_remapped_once() {
+        // With overlapping ranges, a second remap would turn uid 1 into 2.
+        let vfs = Vfs::new(VfsOptions::default());
+        vfs.mount_with_id_mapping(Box::new(FakeFileSystemOne {}), "/x", Some((0, 1, 65536)))
+            .unwrap();
+        let ctx = Context::new();
+        let x = CString::new("x").unwrap();
+        assert_eq!(vfs.lookup(&ctx, ROOT_ID.into(), &x).unwrap().attr.st_uid, 1);
+        let mut uids = Vec::new();
+        vfs.readdirplus(&ctx, ROOT_ID.into(), 0, 4096, 0, &mut |_, entry| {
+            uids.push(entry.attr.st_uid);
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(uids, [1]);
     }
 
     #[test]
@@ -1975,6 +2203,75 @@ mod tests {
     }
 
     #[test]
+    fn test_vfs_root_rejects_stale_mount_record() {
+        let vfs = Vfs::default();
+        let idx = vfs.mount(Box::new(FakeFileSystemOne {}), "/").unwrap();
+        let root = ROOT_ID.into();
+        assert!(matches!(
+            vfs.get_real_rootfs(root),
+            Ok((Right(_), inode)) if inode == VfsInode::new(idx, ROOT_ID)
+        ));
+
+        // Model the publication window of an overmount: the old slot is gone, but the
+        // root mountpoint still points at it.
+        let mut superblocks = vfs.superblocks.load().deref().deref().clone();
+        superblocks[idx as usize] = None;
+        vfs.superblocks.store(Arc::new(superblocks));
+        let root_errno = || {
+            vfs.get_real_rootfs(root)
+                .err()
+                .and_then(|e| e.raw_os_error())
+        };
+        assert_eq!(root_errno(), Some(libc::ENOENT), "retired slot");
+
+        // A stale mountpoints snapshot must also be rejected if the slot is now taken
+        // by a different mount.
+        vfs.next_super.store(idx, Ordering::SeqCst);
+        assert_eq!(
+            vfs.mount(Box::new(FakeFileSystemTwo {}), "/other").unwrap(),
+            idx
+        );
+        assert_eq!(root_errno(), Some(libc::ENOENT), "reused slot");
+    }
+
+    #[test]
+    fn test_mount_reply_keeps_generation_after_slot_reuse() {
+        let vfs = Vfs::default();
+        let idx = vfs
+            .mount_with_id_mapping(Box::new(FakeFileSystemOne {}), "/x", Some((0, 1000, 1)))
+            .unwrap();
+        vfs.init(FsOptions::ASYNC_READ).unwrap();
+        let original = vfs.get_fs_by_idx(idx).unwrap();
+        let before = vfs.mount_root_entry(&original).unwrap();
+        assert_ne!(before.generation, 0);
+        assert_eq!((before.attr.st_uid, before.attr.st_gid), (1000, 1000));
+
+        // Model a READDIRPLUS reader that selected this mount before its slot was reused.
+        vfs.umount("/x").unwrap();
+        vfs.next_super.store(idx, Ordering::SeqCst);
+        let replacement = vfs
+            .mount_with_id_mapping(Box::new(FakeFileSystemOne {}), "/y", Some((0, 2000, 1)))
+            .unwrap();
+        assert_eq!(replacement, idx);
+        let y = CString::new("y").unwrap();
+        let new_root = vfs.lookup(&Context::new(), ROOT_ID.into(), &y).unwrap();
+        assert_eq!(new_root.inode, before.inode);
+        assert_ne!(new_root.generation, before.generation);
+        assert_eq!((new_root.attr.st_uid, new_root.attr.st_gid), (2000, 2000));
+
+        let delayed = vfs.mount_root_entry(&original).unwrap();
+        assert_eq!(
+            (delayed.inode, delayed.generation),
+            (before.inode, before.generation)
+        );
+        assert_eq!((delayed.attr.st_uid, delayed.attr.st_gid), (1000, 1000));
+        let interior = vfs
+            .convert_backend_entry(&original, original.root_entry)
+            .unwrap();
+        assert_eq!(interior.generation, before.generation);
+    }
+
+    #[test]
     fn test_vfs_lookup() {
         let vfs = Vfs::new(VfsOptions::default());
         let fs = FakeFileSystemOne {};
@@ -2041,6 +2338,286 @@ mod tests {
         let (sx, _) = vfs.statx(&ctx, two, None, 0, mask).unwrap();
         assert_eq!((sx.mask, sx.ino), (mask, two.into()));
         assert_eq!((sx.uid, sx.btime.tv_sec), (1000, 42));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn test_submounts() {
+        let ctx = Context::new();
+        let x = CString::new("x").unwrap();
+        let (sub, none) = (FsOptions::SUBMOUNTS, FsOptions::empty());
+        // What out_opts asks for, what the kernel offers, and whether the root of the mount at
+        // /x gets ATTR_SUBMOUNT.
+        for (wanted, offered, marked) in [(sub, sub, true), (sub, none, false), (none, sub, false)]
+        {
+            let mut opts = VfsOptions::default();
+            opts.out_opts.insert(wanted);
+            let vfs = Vfs::new(opts);
+            let idx = vfs.mount(Box::new(FakeFileSystemOne {}), "/x").unwrap();
+            vfs.init(offered).unwrap();
+
+            // A marked root has generation 0, like the automount point the kernel makes for it.
+            let root = vfs.lookup(&ctx, ROOT_ID.into(), &x).unwrap();
+            let expected = if marked {
+                (ATTR_SUBMOUNT, 0)
+            } else {
+                (0, vfs.generation(idx))
+            };
+            assert_eq!((root.attr_flags, root.generation), expected);
+            let mut listed = Vec::new();
+            vfs.readdirplus(&ctx, ROOT_ID.into(), 0, 4096, 0, &mut |_, entry| {
+                listed.push((entry.inode, entry.attr_flags, entry.generation));
+                Ok(1)
+            })
+            .unwrap();
+            assert_eq!(listed, [(root.inode, expected.0, expected.1)]);
+
+            // Below the mount root, a file system's own ATTR_SUBMOUNT needs the same
+            // negotiation.
+            let entry = Entry {
+                inode: 2,
+                attr_flags: ATTR_SUBMOUNT,
+                ..Default::default()
+            };
+            let mnt = vfs.get_fs_by_idx(idx).unwrap();
+            let entry = vfs.convert_backend_entry(&mnt, entry).unwrap();
+            assert_eq!((entry.attr_flags, entry.generation), expected);
+        }
+    }
+
+    #[cfg(all(feature = "async-io", any(target_os = "linux", target_os = "freebsd")))]
+    #[derive(Default)]
+    struct LookupPause {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[derive(Default)]
+    pub(super) struct ExportFs {
+        #[cfg(feature = "async-io")]
+        pause_parent_lookup: Option<Arc<LookupPause>>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    impl ExportFs {
+        const ROOT: u64 = 7;
+        const CHILD: u64 = 8;
+
+        fn entry(inode: u64, attr_flags: u32) -> Entry {
+            Entry {
+                inode,
+                attr: Attr {
+                    ino: inode,
+                    mode: 0o40755,
+                    ..Default::default()
+                }
+                .into(),
+                attr_flags,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    impl FileSystem for ExportFs {
+        type Inode = u64;
+        type Handle = u64;
+
+        fn lookup(&self, _: &Context, parent: u64, name: &CStr) -> Result<Entry> {
+            match (parent, name.to_bytes()) {
+                (Self::ROOT, b"child") => Ok(Self::entry(Self::CHILD, 0)),
+                (Self::CHILD, b"..") => Ok(Self::entry(Self::ROOT, FUSE_ATTR_DAX)),
+                (Self::ROOT, b".") => Ok(Self::entry(Self::ROOT, FUSE_ATTR_DAX | ATTR_SUBMOUNT)),
+                _ => Err(Error::from_raw_os_error(libc::ENOENT)),
+            }
+        }
+    }
+
+    #[cfg(all(feature = "async-io", any(target_os = "linux", target_os = "freebsd")))]
+    #[async_trait::async_trait]
+    impl AsyncFileSystem for ExportFs {
+        async fn async_lookup(&self, ctx: &Context, parent: u64, name: &CStr) -> Result<Entry> {
+            if parent == Self::CHILD && name.to_bytes() == b".." {
+                if let Some(pause) = &self.pause_parent_lookup {
+                    pause.started.notify_one();
+                    pause.resume.notified().await;
+                }
+            }
+            self.lookup(ctx, parent, name)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    impl BackendFileSystem for ExportFs {
+        fn mount(&self) -> Result<(Entry, u64)> {
+            Ok((Self::entry(Self::ROOT, 0), Self::CHILD))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn test_submount_root_generation_from_inside() {
+        let ctx = Context::new();
+        let x = CString::new("x").unwrap();
+        let child_name = CString::new("child").unwrap();
+        let dot_name = CStr::from_bytes_with_nul(CURRENT_DIR_CSTR).unwrap();
+        let parent_name = CStr::from_bytes_with_nul(PARENT_DIR_CSTR).unwrap();
+        for (path, submounts) in [("/x", true), ("/x", false), ("/", true)] {
+            let mut opts = VfsOptions::default();
+            let mut offered = FsOptions::EXPORT_SUPPORT;
+            offered.set(FsOptions::SUBMOUNTS, submounts);
+            opts.out_opts.insert(offered);
+            let vfs = Vfs::new(opts);
+            let idx = vfs.mount(Box::new(ExportFs::default()), path).unwrap();
+            assert!(vfs.init(offered).unwrap().contains(offered));
+
+            let generation = vfs.generation(idx);
+            assert_ne!(generation, 0);
+            let expected_generation = if submounts && path != "/" {
+                0
+            } else {
+                generation
+            };
+            let root = if path == "/" {
+                ROOT_ID.into()
+            } else {
+                let entry = vfs.lookup(&ctx, ROOT_ID.into(), &x).unwrap();
+                assert_eq!(entry.inode, u64::from(VfsInode::new(idx, ExportFs::ROOT)));
+                assert_eq!(entry.generation, expected_generation);
+                assert_eq!(entry.attr_flags, if submounts { ATTR_SUBMOUNT } else { 0 });
+                entry.inode.into()
+            };
+            let child = vfs.lookup(&ctx, root, &child_name).unwrap();
+            assert_eq!(child.generation, generation);
+            let parent = vfs.lookup(&ctx, child.inode.into(), parent_name).unwrap();
+            assert_eq!(parent.inode, u64::from(VfsInode::new(idx, ExportFs::ROOT)));
+            assert_eq!(parent.generation, expected_generation);
+            assert_eq!(parent.attr_flags, FUSE_ATTR_DAX);
+
+            if path != "/" {
+                let dot = vfs.lookup(&ctx, root, dot_name).unwrap();
+                assert_eq!(
+                    (dot.inode, dot.generation),
+                    (parent.inode, parent.generation)
+                );
+                assert_eq!(dot.attr_flags, FUSE_ATTR_DAX);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "async-io", any(target_os = "linux", target_os = "freebsd")))]
+    #[tokio::test]
+    async fn test_async_submount_root_generation_from_inside() {
+        let ctx = Context::new();
+        let x = CString::new("x").unwrap();
+        let child_name = CString::new("child").unwrap();
+        let parent_name = CStr::from_bytes_with_nul(PARENT_DIR_CSTR).unwrap();
+
+        for submounts in [true, false] {
+            let mut opts = VfsOptions::default();
+            opts.out_opts
+                .insert(FsOptions::EXPORT_SUPPORT | FsOptions::SUBMOUNTS);
+            let vfs = Vfs::new(opts);
+            let idx = vfs.mount(Box::new(ExportFs::default()), "/x").unwrap();
+            let mut offered = FsOptions::EXPORT_SUPPORT;
+            offered.set(FsOptions::SUBMOUNTS, submounts);
+            assert_eq!(
+                vfs.init(offered).unwrap() & (FsOptions::EXPORT_SUPPORT | FsOptions::SUBMOUNTS),
+                offered
+            );
+
+            let root_ino = u64::from(VfsInode::new(idx, ExportFs::ROOT));
+            let mount_generation = vfs.generation(idx);
+            assert_ne!(mount_generation, 0);
+            let (generation, boundary_flags) = if submounts {
+                (0, ATTR_SUBMOUNT)
+            } else {
+                (mount_generation, 0)
+            };
+            let boundary = (root_ino, generation, boundary_flags);
+            let root = vfs.async_lookup(&ctx, ROOT_ID.into(), &x).await.unwrap();
+            assert_eq!((root.inode, root.generation, root.attr_flags), boundary);
+
+            let mut listed = Vec::new();
+            vfs.async_readdirplus(&ctx, ROOT_ID.into(), 0, 4096, 0, &mut |_, entry| {
+                listed.push((entry.inode, entry.generation, entry.attr_flags));
+                Ok(1)
+            })
+            .await
+            .unwrap();
+            assert_eq!(listed, [boundary]);
+
+            // An export lookup of ".." reaches the same inode without crossing a mountpoint.
+            let child = vfs
+                .async_lookup(&ctx, root.inode.into(), &child_name)
+                .await
+                .unwrap();
+            let parent = vfs
+                .async_lookup(&ctx, child.inode.into(), parent_name)
+                .await
+                .unwrap();
+            assert_eq!(
+                (parent.inode, parent.generation, parent.attr_flags),
+                (root_ino, generation, FUSE_ATTR_DAX),
+                "interior lookup with SUBMOUNTS={submounts}"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "async-io", any(target_os = "linux", target_os = "freebsd")))]
+    #[tokio::test]
+    async fn test_async_submount_reply_keeps_mount_id_mapping() {
+        let mut opts = VfsOptions::default();
+        let negotiated = FsOptions::EXPORT_SUPPORT | FsOptions::SUBMOUNTS;
+        opts.out_opts.insert(negotiated);
+        let vfs = Vfs::new(opts);
+        let pause = Arc::new(LookupPause::default());
+        let backend = ExportFs {
+            pause_parent_lookup: Some(pause.clone()),
+        };
+        let idx = vfs
+            .mount_with_id_mapping(Box::new(backend), "/x", Some((0, 1000, 1)))
+            .unwrap();
+        assert!(vfs.init(negotiated).unwrap().contains(negotiated));
+
+        let original = vfs.get_fs_by_idx(idx).unwrap();
+        let ctx = Context::new();
+        let parent_name = CStr::from_bytes_with_nul(PARENT_DIR_CSTR).unwrap();
+        let lookup = vfs.async_lookup(&ctx, VfsInode::new(idx, ExportFs::CHILD), parent_name);
+        tokio::pin!(lookup);
+        tokio::select! {
+            _ = pause.started.notified() => (),
+            _ = &mut lookup => panic!("lookup finished without waiting for slot reuse"),
+        }
+
+        // The request already reached the old backend. Replace its slot before it replies.
+        vfs.umount("/x").unwrap();
+        vfs.next_super.store(idx, Ordering::SeqCst);
+        let replacement = vfs
+            .mount_with_id_mapping(Box::new(FakeFileSystemOne {}), "/y", Some((0, 2000, 1)))
+            .unwrap();
+        assert_eq!(replacement, idx);
+        let y = CString::new("y").unwrap();
+        let new_root = vfs.lookup(&ctx, ROOT_ID.into(), &y).unwrap();
+        assert_eq!((new_root.attr.st_uid, new_root.attr.st_gid), (2000, 2000));
+        pause.resume.notify_one();
+
+        let root = lookup.await.unwrap();
+        let old_ino = u64::from(VfsInode::new(idx, ExportFs::ROOT));
+        assert_eq!(
+            (root.inode, root.generation, root.attr_flags),
+            (old_ino, 0, FUSE_ATTR_DAX)
+        );
+        assert_eq!((root.attr.st_uid, root.attr.st_gid), (1000, 1000));
+
+        // A boundary reply from a reader that already selected that mount uses the same mapping.
+        let boundary = vfs.mount_root_entry(&original).unwrap();
+        assert_eq!((boundary.attr.st_uid, boundary.attr.st_gid), (1000, 1000));
     }
 
     #[test]
@@ -2242,16 +2819,11 @@ mod tests {
     #[test]
     fn test_allocate_fs_idx() {
         let vfs = Vfs::new(VfsOptions::default());
-        let _guard = vfs.lock.lock().unwrap();
 
         // Test case: allocate all available fs idx
-        for _ in 0..255 {
-            let fs = FakeFileSystemOne {};
-            let index = vfs.allocate_fs_idx().unwrap();
-            let mut superblocks = vfs.superblocks.load().deref().deref().clone();
-
-            superblocks[index as usize] = Some(Arc::new(Box::new(fs)));
-            vfs.superblocks.store(Arc::new(superblocks));
+        for index in 0..255 {
+            vfs.mount(Box::new(FakeFileSystemOne {}), &format!("/fs{index}"))
+                .unwrap();
         }
 
         // Test case: fail to allocate more fs idx if all have been allocated

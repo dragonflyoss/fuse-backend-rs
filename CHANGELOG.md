@@ -108,6 +108,11 @@
   thread pool when that is enabled. There it is opt-in through
   `Config::allow_syncfs`, because an unprivileged guest could otherwise force
   writeback of the whole backing file system; the default answer is `ENOSYS`.
+- [367](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/367): On fresh connections, `Vfs` marks mount points below `/` with
+  `ATTR_SUBMOUNT` when `FsOptions::SUBMOUNTS` is negotiated, so each gets its
+  own `st_dev`. Otherwise `Vfs` clears that flag on Linux and FreeBSD. Version 4
+  VFS snapshots save the reply policy so live restore does not change existing
+  mounts; snapshots from earlier versions keep legacy replies.
 - [304](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/304): Give FreeBSD a verification path. The Linux wire-format ABI
   body moves out of `fuse_abi_linux.rs` into a shared `fuse_abi_wire.rs`
   (each per-OS prelude re-exports the libc names the body uses), and a new
@@ -450,6 +455,10 @@
   and no code in the workspace relied on it.
 
 ### Fixed
+- [367](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/367): `Vfs` applies the id mapping to the root entry of a mounted file
+  system once. LOOKUP applied it a second time, so with a mapping whose ranges
+  overlap, such as (0, 1, 65536), LOOKUP and READDIRPLUS disagreed about the
+  owner of the mount root.
 - [367](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/367): CREATE and TMPFILE replies carry the `attr_flags` of the file system's `Entry`, like
   the other replies with an entry. Both servers sent 0, so a file created on a
   virtio-fs mount with per-file DAX got DAX only after the kernel evicted its
