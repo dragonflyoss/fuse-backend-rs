@@ -30,7 +30,7 @@ impl AsyncFileSystem for Vfs {
                 // parent is in an underlying rootfs
                 let entry = fs.async_lookup(ctx, idata.ino(), name).await?;
                 // lookup success, hash it to a real fuse inode
-                self.convert_backend_entry(idata, entry)
+                self.convert_backend_entry(&fs, entry)
             }
         }
     }
@@ -135,9 +135,7 @@ impl AsyncFileSystem for Vfs {
             (Right(fs), idata) => fs
                 .async_create(&ctx, idata.ino(), name, args)
                 .await
-                .and_then(|(a, b, c, d)| {
-                    self.convert_backend_entry(idata, a).map(|a| (a, b, c, d))
-                }),
+                .and_then(|(a, b, c, d)| self.convert_backend_entry(&fs, a).map(|a| (a, b, c, d))),
         }
     }
 
@@ -156,13 +154,10 @@ impl AsyncFileSystem for Vfs {
 
         match self.get_real_rootfs(parent)? {
             (Left(fs), idata) => fs.tmpfile(&ctx, idata.ino(), args),
-            (Right(fs), idata) => {
-                fs.async_tmpfile(&ctx, idata.ino(), args)
-                    .await
-                    .and_then(|(a, b, c, d)| {
-                        self.convert_backend_entry(idata, a).map(|a| (a, b, c, d))
-                    })
-            }
+            (Right(fs), idata) => fs
+                .async_tmpfile(&ctx, idata.ino(), args)
+                .await
+                .and_then(|(a, b, c, d)| self.convert_backend_entry(&fs, a).map(|a| (a, b, c, d))),
         }
         .map_err(tmpfile_error)
     }
@@ -321,7 +316,7 @@ impl AsyncFileSystem for Vfs {
                     size,
                     offset,
                     &mut |mut dir_entry, entry| {
-                        let entry = self.convert_backend_entry(idata, entry)?;
+                        let entry = self.convert_backend_entry(&fs, entry)?;
                         dir_entry.ino = entry.inode;
                         add_entry(dir_entry, entry)
                     },
@@ -380,7 +375,7 @@ impl AsyncFileSystem for Vfs {
             (Right(fs), idata) => fs
                 .async_symlink(&ctx, linkname, idata.ino(), name)
                 .await
-                .and_then(|e| self.convert_backend_entry(idata, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         }
     }
 
@@ -402,7 +397,7 @@ impl AsyncFileSystem for Vfs {
             (Right(fs), idata) => fs
                 .async_mknod(&ctx, idata.ino(), name, mode, rdev, umask)
                 .await
-                .and_then(|e| self.convert_backend_entry(idata, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         }
     }
 
@@ -423,7 +418,7 @@ impl AsyncFileSystem for Vfs {
             (Right(fs), idata) => fs
                 .async_mkdir(&ctx, idata.ino(), name, mode, umask)
                 .await
-                .and_then(|e| self.convert_backend_entry(idata, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         }
     }
 
@@ -499,7 +494,7 @@ impl AsyncFileSystem for Vfs {
             Right(fs) => fs
                 .async_link(ctx, idata_old.ino(), idata_new.ino(), newname)
                 .await
-                .and_then(|e| self.convert_backend_entry(idata_new, e)),
+                .and_then(|e| self.convert_backend_entry(&fs, e)),
         };
         link_result(result)
     }
