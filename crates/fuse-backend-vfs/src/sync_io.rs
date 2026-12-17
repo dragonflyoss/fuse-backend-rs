@@ -207,6 +207,7 @@ impl FileSystem for Vfs {
             for fs in superblocks.iter().flatten() {
                 fs.init(n_opts.out_opts)?;
             }
+            self.manage_submounts.store(true, Ordering::Release);
             self.initialized.store(true, Ordering::Release);
         }
 
