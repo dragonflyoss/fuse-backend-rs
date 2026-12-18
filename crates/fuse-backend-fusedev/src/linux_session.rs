@@ -81,6 +81,9 @@ pub struct FuseSession {
     detached: Mutex<bool>,
     // The unique ID of the mount, on Linux 6.8+. See is_unmounted().
     mount_id: Option<u64>,
+    // The fusectl name of the connection that mount() made, if it could tell. See
+    // open_abort_file().
+    connection: Option<u32>,
 }
 
 impl FuseSession {
@@ -126,6 +129,7 @@ impl FuseSession {
             splice_write: false,
             detached: Mutex::new(false),
             mount_id: None,
+            connection: None,
         })
     }
 
@@ -180,6 +184,7 @@ impl FuseSession {
     /// Force setting the associated FUSE session file.
     pub fn set_fuse_file(&mut self, file: File) {
         self.file = Some(file);
+        self.connection = None;
     }
 
     /// Set custom mount flags for the session.
@@ -258,7 +263,7 @@ impl FuseSession {
         // yet, so check for unique mount IDs first. The statx can't see another namespace.
         let has_mount_ids =
             self.target_mntns.is_none() && unique_mount_id(&self.mountpoint).is_some();
-        let (file, socket) = fuse_kern_mount(
+        let (file, socket, connection) = fuse_kern_mount(
             &self.mountpoint,
             &self.fsname,
             &self.subtype,
@@ -271,6 +276,7 @@ impl FuseSession {
 
         fcntl(&file, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
             .map_err(|e| SessionFailure(format!("set fd nonblocking: {e}")))?;
+        self.connection = connection.or_else(|| fdinfo_connection(&file));
         self.file = Some(file);
         self.keep_alive = socket;
         self.mount_id = has_mount_ids
@@ -718,7 +724,8 @@ fn open_fuse_device() -> Result<File> {
         .map_err(|e| SessionFailure(format!("open {FUSE_DEVICE}: {e}")))
 }
 
-/// Mount a fuse file system
+/// Mount a fuse file system. Returns the fuse fd, fusermount's socket and, after fsmount(), the
+/// fusectl name of the connection.
 #[allow(clippy::too_many_arguments)]
 fn fuse_kern_mount(
     mountpoint: &Path,
@@ -729,7 +736,7 @@ fn fuse_kern_mount(
     allow_other: bool,
     target_mntns: Option<libc::pid_t>,
     fusermount: &str,
-) -> Result<(File, Option<UnixStream>)> {
+) -> Result<(File, Option<UnixStream>, Option<u32>)> {
     let meta = mountpoint
         .metadata()
         .map_err(|e| SessionFailure(format!("stat {mountpoint:?}: {e}")))?;
@@ -773,11 +780,12 @@ fn fuse_kern_mount(
             auto_unmount,
             target_mntns,
             fusermount,
-        );
+        )
+        .map(|(file, socket)| (file, socket, None));
     }
 
     match fuse_fsmount(mountpoint, fsname, subtype, &opts, flags, target_mntns) {
-        Ok(()) => return Ok((file, None)),
+        Ok(connection) => return Ok((file, None, connection)),
         Err(e) => debug!("can't mount {mountpoint:?} with fsmount(), falling back: {e}"),
     }
 
@@ -812,7 +820,7 @@ fn fuse_kern_mount(
         )
     };
     match in_mntns(target_mntns, mount2) {
-        Ok(()) => Ok((file, None)),
+        Ok(()) => Ok((file, None, None)),
         // As before, fusermount mounts without the privileges for mount(2). In another mntns, it
         // takes over on any error.
         Err(e) if e == Errno::EPERM || target_mntns.is_some() => fuse_fusermount_mount(
@@ -824,7 +832,8 @@ fn fuse_kern_mount(
             auto_unmount,
             target_mntns,
             fusermount,
-        ),
+        )
+        .map(|(file, socket)| (file, socket, None)),
         Err(e) => Err(SessionFailure(format!(
             "failed to mount {mountpoint:?}: {e}"
         ))),
@@ -841,6 +850,7 @@ fn owned_fd(ret: libc::c_long) -> nix::Result<OwnedFd> {
 /// Mount a fuse file system like mount(2) does with `flags` and `opts`, through fsopen(),
 /// fsconfig(), fsmount() and move_mount() of Linux 5.2 and later. With `target_mntns`, a helper
 /// thread moves the mount into that mount namespace. Fails with EINVAL for flags it can't set.
+/// Returns the fusectl name of the connection, if the mount's statx() tells it.
 fn fuse_fsmount(
     mountpoint: &Path,
     fsname: &str,
@@ -848,7 +858,7 @@ fn fuse_fsmount(
     opts: &str,
     flags: MsFlags,
     target_mntns: Option<libc::pid_t>,
-) -> nix::Result<()> {
+) -> nix::Result<Option<u32>> {
     // From include/uapi/linux/mount.h, which libc covers only since 0.2.187.
     const FSOPEN_CLOEXEC: c_uint = 0x1;
     const FSCONFIG_SET_FLAG: c_uint = 0;
@@ -944,7 +954,8 @@ fn fuse_fsmount(
             )
         })
         .map(drop)
-    })
+    })?;
+    Ok(mount_connection(&mnt))
 }
 
 /// Run `f` on a new thread in the mount namespace of process `pid`, leaving the calling thread in
@@ -1076,7 +1087,7 @@ fn is_torn_down(file: &File) -> bool {
 
 /// The minor device number of the last mount at `mountpoint`, an
 /// absolute path, in `mountinfo`, the format of /proc/self/mountinfo.
-#[cfg(any(test, feature = "uring"))]
+#[cfg(test)]
 pub(crate) fn mount_minor(mountinfo: &str, mountpoint: &Path) -> Option<u32> {
     // mountinfo writes space, tab, newline and backslash as octal escapes.
     let mountpoint: String = mountpoint
@@ -1099,8 +1110,52 @@ pub(crate) fn mount_minor(mountinfo: &str, mountpoint: &Path) -> Option<u32> {
     })
 }
 
+/// Open the `abort` file of the connection of `session` in the fusectl file system.
+/// Writing to it ends the connection, like `umount -f`. Once the connection is gone, writes do
+/// nothing, so the file never ends a later connection that got the same number.
+///
+/// fusectl names a connection after the device number of its superblock, which
+/// `FuseSession::mount()` takes from the session's own descriptors, not from the mountpoint,
+/// where another file system may be mounted over it. A connection that has ended may have
+/// passed its number on, so the file counts only if the session's connection is still up once
+/// it is open. A session that didn't mount itself has no abort file, and neither has one that
+/// mounted with mount(2) or fusermount before Linux 6.16. The file belongs to the user that
+/// mounted the file system.
+pub(crate) fn open_abort_file(session: &FuseSession) -> io::Result<File> {
+    let (Some(connection), Some(file)) = (session.connection, &session.file) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the session doesn't know its connection",
+        ));
+    };
+    let abort = OpenOptions::new()
+        .write(true)
+        .open(format!("/sys/fs/fuse/connections/{connection}/abort"))?;
+    // A torn down connection reports POLLERR, and a failed poll can't tell.
+    let mut fds = [PollFd::new(file.as_fd(), PollFlags::empty())];
+    if poll(&mut fds, PollTimeout::from(0u16)) != Ok(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "the connection has ended",
+        ));
+    }
+    Ok(abort)
+}
+
+/// The fusectl name of the connection of the fuse fd `file`, from its fdinfo on Linux 6.16 and
+/// later.
+fn fdinfo_connection(file: &File) -> Option<u32> {
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("fuse_connection:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// The minor device number of the last mount at `mountpoint` in /proc/self/mountinfo.
-#[cfg(any(test, feature = "uring"))]
+#[cfg(test)]
 pub(crate) fn mount_minor_at(mountpoint: &Path) -> Option<u32> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     mount_minor(&mountinfo, mountpoint)
@@ -1118,37 +1173,62 @@ fn is_unmounted(file: &File, mountpoint: &Path, mount_id: Option<u64>) -> bool {
     }
 }
 
-/// The unique ID of the mount at `mountpoint`, on Linux 6.8+. The kernel never reuses one.
-fn unique_mount_id(mountpoint: &Path) -> Option<u64> {
-    // From the uapi headers, because older libc releases lack these flags, and statx() on musl.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Statx {
-        stx_mask: u32,
-        _blksize: u32,
-        _fields: [u64; 17],
-        stx_mnt_id: u64,
-        _spare: [u64; 13],
-    }
-    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
-    const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
+/// The fields of struct statx that the session reads, from the uapi headers, because older libc
+/// releases lack the flags below, and statx() on musl.
+#[repr(C)]
+#[derive(Default)]
+struct Statx {
+    stx_mask: u32,
+    _blksize: u32,
+    _fields: [u64; 16],
+    stx_dev_major: u32,
+    stx_dev_minor: u32,
+    stx_mnt_id: u64,
+    _spare: [u64; 13],
+}
 
+// The fields sit where struct statx has them.
+const _: () = assert!(
+    size_of::<Statx>() == 256
+        && std::mem::offset_of!(Statx, stx_dev_major) == 136
+        && std::mem::offset_of!(Statx, stx_mnt_id) == 144
+);
+
+/// statx() of `path` at `dirfd` with `flags` and `mask`. It doesn't let FUSE refresh the
+/// attributes with a GETATTR, which nobody may serve yet.
+fn statx(dirfd: RawFd, path: &CStr, flags: libc::c_int, mask: u32) -> Option<Statx> {
+    const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
     let mut stx = Statx::default();
     // Safe because stx has the size of a struct statx, and the kernel writes nothing else.
-    let res = mountpoint
-        .with_nix_path(|path| unsafe {
-            libc::syscall(
-                libc::SYS_statx,
-                libc::AT_FDCWD,
-                path.as_ptr(),
-                // Don't let FUSE refresh the attributes with a GETATTR, or set off an automount.
-                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | AT_STATX_DONT_SYNC,
-                STATX_MNT_ID_UNIQUE,
-                &mut stx as *mut Statx,
-            )
-        })
-        .ok()?;
-    (res == 0 && stx.stx_mask & STATX_MNT_ID_UNIQUE != 0).then_some(stx.stx_mnt_id)
+    let res = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            dirfd,
+            path.as_ptr(),
+            flags | AT_STATX_DONT_SYNC,
+            mask,
+            &mut stx as *mut Statx,
+        )
+    };
+    (res == 0).then_some(stx)
+}
+
+/// The unique ID of the mount at `mountpoint`, on Linux 6.8+. The kernel never reuses one.
+fn unique_mount_id(mountpoint: &Path) -> Option<u64> {
+    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+    // Don't set off an automount.
+    let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
+    let stx = mountpoint
+        .with_nix_path(|path| statx(libc::AT_FDCWD, path, flags, STATX_MNT_ID_UNIQUE))
+        .ok()??;
+    (stx.stx_mask & STATX_MNT_ID_UNIQUE != 0).then_some(stx.stx_mnt_id)
+}
+
+/// The fusectl name of the connection of the mount `mnt`, which is the kernel's device number of
+/// its superblock, `major << 20 | minor`.
+fn mount_connection(mnt: &OwnedFd) -> Option<u32> {
+    let stx = statx(mnt.as_raw_fd(), <&CStr>::default(), libc::AT_EMPTY_PATH, 0)?;
+    Some(stx.stx_dev_major << 20 | stx.stx_dev_minor)
 }
 
 /// Detach a fuse file system from the mount tree, in the mount namespace of `target_mntns` if
@@ -1461,6 +1541,58 @@ mod tests {
         check_umount_spares_later_mount(true);
     }
 
+    /// The abort file of a session ends its own connection, also when another file system is
+    /// mounted over it, where mountinfo would point. The session mounts with fsmount() and with
+    /// mount(2).
+    #[test]
+    fn test_abort_file_of_covered_mount() {
+        use std::io::Write;
+
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("not root, skipping");
+            return;
+        }
+        for fsmount in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let mut se = FuseSession::new(dir.as_path(), "abort_file_test", "", false).unwrap();
+            if fsmount {
+                se.mount().unwrap();
+                // The fsmount() descriptor and the fdinfo name the same connection.
+                let fdinfo = fdinfo_connection(se.get_fuse_file().unwrap());
+                assert!(fdinfo.is_none() || fdinfo == se.connection);
+            } else {
+                without_syscall(libc::SYS_fsopen, Errno::ENOSYS, || se.mount()).unwrap();
+            }
+            let mountpoint = se.mountpoint().to_owned();
+            // Nobody serves either connection, and mount(2) sends no request.
+            let other = open_fuse_device().unwrap();
+            let opts = format!(
+                "fd={},rootmode=40000,user_id={},group_id={}",
+                other.as_raw_fd(),
+                getuid(),
+                getgid()
+            );
+            mount(
+                Some("other"),
+                &mountpoint,
+                Some("fuse"),
+                MsFlags::empty(),
+                Some(opts.as_str()),
+            )
+            .unwrap();
+
+            match open_abort_file(&se) {
+                Ok(mut abort) => {
+                    abort.write_all(b"1").unwrap();
+                    assert!(is_torn_down(se.get_fuse_file().unwrap()));
+                    assert!(!is_torn_down(&other));
+                }
+                Err(e) => eprintln!("no abort file with fsmount {fsmount} ({e}), skipping"),
+            }
+            umount2(&mountpoint, MntFlags::MNT_DETACH).unwrap();
+        }
+    }
+
     /// Run `f` on a new thread on which `syscall` fails with `errno`.
     fn without_syscall<T: Send>(
         syscall: libc::c_long,
@@ -1677,6 +1809,7 @@ mod asyncio {
     use fuse_backend_core::async_runtime;
     use fuse_backend_core::buffer::Reader;
 
+    use crate::serving::WorkerActivity;
     use crate::{FuseBuf, FuseDevReaderExt, FuseDevWriter};
 
     /// Default limit on the number of concurrently processed requests.
@@ -1771,6 +1904,7 @@ mod asyncio {
         buf_size: usize,
         max_inflight: usize,
         leaked: Arc<AtomicUsize>,
+        activity: Option<WorkerActivity>,
     }
 
     impl<F: AsyncFileSystem + Sync> FuseDevTask<F> {
@@ -1846,6 +1980,7 @@ mod asyncio {
                 buf_size,
                 max_inflight: max_inflight.max(1),
                 leaked: Arc::default(),
+                activity: None,
             }
         }
 
@@ -1854,6 +1989,11 @@ mod asyncio {
         /// flight when the request was dropped or completed. See `async_file::TrackedRequest`.
         pub fn leaked_requests(&self) -> usize {
             self.leaked.load(Ordering::Relaxed)
+        }
+
+        /// Report whether the task serves requests to its serving layer.
+        pub(crate) fn report_activity(&mut self, activity: WorkerActivity) {
+            self.activity = Some(activity);
         }
 
         /// Handler to process fuse requests in asynchronous mode.
@@ -1995,6 +2135,11 @@ mod asyncio {
                     });
 
                     let result = loop {
+                        if inflight.is_empty() {
+                            if let Some(activity) = &self.activity {
+                                activity.idle();
+                            }
+                        }
                         tokio::select! {
                             biased;
                             // Complete in-flight requests first, see the function doc.
@@ -2028,6 +2173,9 @@ mod asyncio {
                         break 'serve;
                     }
                     Ok(Some(len)) => {
+                        if let Some(activity) = &self.activity {
+                            activity.busy();
+                        }
                         let request = handle_request(self.server.clone(), fd, buf, len);
                         // SAFETY: the request owns its buffer, which it returns, and an
                         // `Arc` of the server, so a leak keeps the file system alive too.

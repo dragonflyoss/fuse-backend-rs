@@ -70,7 +70,7 @@ use tokio::io::{unix::AsyncFd, Interest};
 use vm_memory::bitmap::BitmapSlice;
 use vm_memory::mmap::MmapRegion;
 
-use crate::linux_session::mount_minor_at;
+use crate::linux_session::open_abort_file;
 use crate::serving::{FuseServing, WorkerSet};
 #[cfg(feature = "async-io")]
 use crate::FuseDevTask;
@@ -1647,26 +1647,18 @@ impl Drop for RoundsGuard<'_> {
 /// Ending the connection fails those requests and the other workers'
 /// commands instead, so every worker stops and `wait()` returns.
 struct ConnectionAbort {
-    /// `/sys/fs/fuse/connections/<minor>/abort`, if fusectl is mounted.
-    path: Option<std::path::PathBuf>,
+    /// The fusectl `abort` file of the connection, or why it can't be opened.
+    file: std::io::Result<File>,
     /// Whether a worker ended the connection already.
     done: AtomicBool,
 }
 
 impl ConnectionAbort {
-    /// The abort file of the connection mounted at `mountpoint`. fusectl
-    /// names connections after the minor number of the mount's device,
-    /// which comes from /proc/self/mountinfo, because a stat() of the
-    /// mountpoint would wait for a FUSE request that nobody serves yet.
-    /// `FuseSession` keeps the mountpoint canonical, as mountinfo has it.
-    fn new(mountpoint: &std::path::Path) -> ConnectionAbort {
-        let path = mount_minor_at(mountpoint)
-            .map(|minor| {
-                std::path::PathBuf::from(format!("/sys/fs/fuse/connections/{minor}/abort"))
-            })
-            .filter(|path| path.exists());
+    /// The abort file of the connection of `session`, see
+    /// [`open_abort_file`].
+    fn new(session: &FuseSession) -> ConnectionAbort {
         ConnectionAbort {
-            path,
+            file: open_abort_file(session),
             done: AtomicBool::new(false),
         }
     }
@@ -1676,11 +1668,17 @@ impl ConnectionAbort {
         if self.done.swap(true, Ordering::AcqRel) {
             return;
         }
-        let Some(path) = &self.path else {
-            error!("uring: can't end the FUSE connection without fusectl, unmount it by hand");
-            return;
+        let mut file = match self.file.as_ref() {
+            Ok(file) => file,
+            Err(e) => {
+                error!(
+                    "uring: can't open the fusectl abort file ({e}), so unmount the FUSE \
+                     connection by hand"
+                );
+                return;
+            }
         };
-        if let Err(e) = std::fs::write(path, b"1") {
+        if let Err(e) = file.write_all(b"1") {
             error!("uring: can't end the FUSE connection, unmount it by hand: {e}");
         }
     }
@@ -1688,8 +1686,8 @@ impl ConnectionAbort {
 
 /// Whether a worker that stopped with `result` failed while the connection
 /// was up. Commands fail with ENOTCONN, ENODEV or ECANCELED once it ended,
-/// also through an unmount from outside, and its minor number may then
-/// belong to a new connection already.
+/// also through an unmount from outside, and then there is nothing left to
+/// end.
 fn failed_while_connected(result: &io::Result<()>, exit: &AtomicBool) -> bool {
     match result {
         Ok(()) => false,
@@ -2426,7 +2424,7 @@ impl<F: FileSystem + Send + Sync + 'static> UringFuseServing<F> {
 
         // Build one worker per entry set, cloning the fuse fd up front so
         // cloning failures are reported before any thread is spawned.
-        let abort = Arc::new(ConnectionAbort::new(session.mountpoint()));
+        let abort = Arc::new(ConnectionAbort::new(&session));
         let nr_rounds = spread.iter().flatten().map(|&(_, round)| round + 1).max();
         let rounds = Arc::new(RegisterRounds::new(workers, nr_rounds.unwrap_or(1)));
         #[cfg(test)]
@@ -2684,6 +2682,7 @@ impl<F: FileSystem + Send + Sync + 'static> FuseServing for UringFuseServing<F> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux_session::mount_minor_at;
 
     use vmm_sys_util::tempdir::TempDir;
 
@@ -3454,7 +3453,7 @@ mod tests {
             rounds: Arc::new(RegisterRounds::new(1, 1)),
             server: Arc::new(Server::new(Arc::new(fs))),
             abort: Arc::new(ConnectionAbort {
-                path: None,
+                file: Err(std::io::ErrorKind::NotFound.into()),
                 done: AtomicBool::new(false),
             }),
             leaked: Arc::new(AtomicUsize::new(0)),
@@ -4068,8 +4067,8 @@ mod tests {
         let mut se = FuseSession::new(mnt.as_path(), "uring_panic_test", "", false).unwrap();
         se.mount().unwrap();
         let mountpoint = se.mountpoint().to_owned();
-        if ConnectionAbort::new(se.mountpoint()).path.is_none() {
-            eprintln!("fusectl isn't mounted, skipping");
+        if let Err(e) = ConnectionAbort::new(&se).file {
+            eprintln!("can't open the fusectl abort file ({e}), skipping");
             return;
         }
         let cfg = UringConfig {
@@ -4133,9 +4132,9 @@ mod tests {
         let mut se = FuseSession::new(mnt.as_path(), "uring_serving_test", "", false).unwrap();
         se.mount().unwrap();
         let mountpoint = se.mountpoint().to_owned();
-        let abort = ConnectionAbort::new(se.mountpoint());
-        if abort.path.is_none() {
-            eprintln!("fusectl isn't mounted, skipping");
+        let abort = ConnectionAbort::new(&se);
+        if let Err(e) = &abort.file {
+            eprintln!("can't open the fusectl abort file ({e}), skipping");
             return;
         }
         let cfg = UringConfig {

@@ -478,6 +478,16 @@
 - [329](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/329): The servers no longer reply to NOTIFY_REPLY. The kernel takes no reply to it, and
   sends it under the unique number that the server picked for NOTIFY_RETRIEVE, so a reply could
   end another request.
+- [359](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/359): Dropping a `SyncFuseServing` or `AsyncFuseServing` while files on the mount are
+  open ends the connection through fusectl once no worker is busy with a request, and requests on
+  those files fail with `ENOTCONN`, as can a request that a worker has just read. A child process
+  that inherited a `/dev/fuse` fd kept the connection up after the workers stopped, and an exec
+  that closed a file on the mount before that fd hung the child for good in `fuse_flush()`. With
+  blocking channels or the tokio-uring runtime, the drop no longer waits until the files are
+  closed. This needs fusectl and a session that mounted itself with the new mount API or on
+  Linux 6.16 and later. Otherwise the drop behaves as before. A failing `UringFuseServing` worker
+  ends the connection under the same conditions, instead of the last connection mounted at the
+  mountpoint.
 - [322](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/322): With `allow_direct_io` off, a create with O_DIRECT no longer opens the new host
   file with O_DIRECT, which made buffered IO on it fail with EINVAL. `PassthroughFs::create()`
   now builds the host open flags with the same helper as `open_inode()`.
