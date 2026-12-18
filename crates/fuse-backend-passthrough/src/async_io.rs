@@ -1082,6 +1082,17 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
             };
         }
 
+        // A writer that prefers a file descriptor, such as a zero-copy reply
+        // over io_uring, would copy what the inline read below or the thread
+        // pool reads through memory, so it gets the file right away. Its read
+        // through the descriptor is native IO and enters the gate. It takes
+        // only the descriptor, so the file object needn't block.
+        if w.prefers_fd() {
+            let _gate = IoGate::enter(&data, false).await;
+            let file = self.async_file_from_data(&data, flags, false)?;
+            return SendZeroCopyFuture(w.async_write_from(file, size as usize, offset)).await;
+        }
+
         // Buffered requests first try an inline non-blocking read: the
         // page cache serves them without a round trip through the
         // asynchronous IO engine. It holds the O_DIRECT flag guard like the
@@ -1918,6 +1929,8 @@ mod tests {
         /// (`inline`/`inline-eagain`/`inline-eof`/`inline-unsupported`/`async`,
         /// count, offset) per call.
         events: Vec<(&'static str, usize, u64)>,
+        /// What `prefers_fd()` returns.
+        prefers_fd: bool,
     }
 
     impl PathRecorder {
@@ -1929,6 +1942,7 @@ mod tests {
                 inline_served: 0,
                 data: Vec::new(),
                 events: Vec::new(),
+                prefers_fd: false,
             }
         }
     }
@@ -1973,6 +1987,10 @@ mod tests {
             self.events.push(("inline", n, off));
             self.data.extend_from_slice(&self.source[start..start + n]);
             Ok(n)
+        }
+
+        fn prefers_fd(&self) -> bool {
+            self.prefers_fd
         }
 
         fn available_bytes(&self) -> usize {
@@ -2199,6 +2217,42 @@ mod tests {
             assert_eq!(n, 10);
             assert_eq!(w.data, b"abcdefghij");
             assert_eq!(w.events, [("inline-eagain", 10, 0), ("async", 10, 0)]);
+        });
+    }
+
+    /// A writer that prefers a file descriptor skips the inline read, which
+    /// would hand it a file without one.
+    #[test]
+    fn test_async_read_prefers_fd_writer() {
+        let (fs, source) = prepare_async_fs();
+        let ctx = prepare_context();
+        std::fs::write(source.as_path().join("testfile"), b"abcdefghij").unwrap();
+        let name = CString::new("testfile").unwrap();
+
+        async_runtime::block_on(async {
+            let entry = fs.async_lookup(&ctx, ROOT_ID, &name).await.unwrap();
+            let (handle, _opts, _) = fs
+                .async_open(&ctx, entry.inode, libc::O_RDONLY as u32, 0)
+                .await
+                .unwrap();
+            let mut w = PathRecorder::new(b"abcdefghij", usize::MAX);
+            w.prefers_fd = true;
+            let n = fs
+                .async_read(
+                    &ctx,
+                    entry.inode,
+                    handle.unwrap(),
+                    &mut w,
+                    10,
+                    0,
+                    None,
+                    libc::O_RDONLY as u32,
+                )
+                .await
+                .unwrap();
+            assert_eq!(n, 10);
+            assert_eq!(w.data, b"abcdefghij");
+            assert_eq!(w.events, [("async", 10, 0)]);
         });
     }
 
@@ -2660,6 +2714,67 @@ mod tests {
         let content = std::fs::read(source.as_path().join("mixed_io_file")).unwrap();
         assert_eq!(&content[1..=BLOCK], &[1; BLOCK][..]);
         assert_eq!(&content[2 * BLOCK..], &[2; BLOCK][..]);
+    }
+
+    // The same for a READ whose writer prefers a file descriptor, which skips
+    // the inline read and goes to native IO right away. Without the thread
+    // pool, the O_DIRECT read sets O_DIRECT on the runtime thread before
+    // io_uring submits the native read. With the pool, the runtime submits
+    // the native read before the pool thread sets O_DIRECT.
+    #[test]
+    fn test_async_prefers_fd_read_with_direct_io() {
+        const BLOCK: usize = 4096;
+
+        let (fs, source) = prepare_async_fs_shared(false);
+        if !supports_direct_io(&source, "test_async_prefers_fd_read_with_direct_io") {
+            return;
+        }
+        let ctx = prepare_context();
+        let content: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 251) as u8).collect();
+        std::fs::write(source.as_path().join("mixed_io_file"), &content).unwrap();
+        let name = CString::new("mixed_io_file").unwrap();
+
+        async_runtime::block_on(async {
+            let entry = fs.async_lookup(&ctx, ROOT_ID, &name).await.unwrap();
+            let (handle, _opts, _) = fs
+                .async_open(&ctx, entry.inode, libc::O_RDONLY as u32, 0)
+                .await
+                .unwrap();
+            let handle = handle.unwrap();
+
+            // The native read at offset 1 is unaligned.
+            let mut native_writer = PathRecorder::new(&[], usize::MAX);
+            native_writer.prefers_fd = true;
+            let mut direct_writer = PathRecorder::new(&[], usize::MAX);
+            let native = fs.async_read(
+                &ctx,
+                entry.inode,
+                handle,
+                &mut native_writer,
+                BLOCK as u32,
+                1,
+                None,
+                libc::O_RDONLY as u32,
+            );
+            let direct = fs.async_read(
+                &ctx,
+                entry.inode,
+                handle,
+                &mut direct_writer,
+                BLOCK as u32,
+                2 * BLOCK as u64,
+                None,
+                (libc::O_RDONLY | libc::O_DIRECT) as u32,
+            );
+            // Poll the native read first, so it waits for io_uring while
+            // the O_DIRECT read is served.
+            let (native_res, direct_res) = tokio::join!(biased; native, direct);
+            assert_eq!(native_res.unwrap(), BLOCK);
+            assert_eq!(direct_res.unwrap(), BLOCK);
+            assert_eq!(native_writer.events, [("async", BLOCK, 1)]);
+            assert_eq!(native_writer.data, &content[1..=BLOCK]);
+            assert_eq!(direct_writer.data, &content[2 * BLOCK..]);
+        });
     }
 
     // With the thread pool, O_DIRECT requests do their IO on the pool's
