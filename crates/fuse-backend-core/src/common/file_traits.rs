@@ -488,6 +488,12 @@ mod async_io {
     /// io_uring IO keeps to that.
     #[async_trait::async_trait(?Send)]
     pub trait AsyncFileReadWriteVolatile {
+        /// The file descriptor behind this file, if it has one, like
+        /// [FileReadWriteVolatile::raw_fd].
+        fn raw_fd(&self) -> Option<RawFd> {
+            None
+        }
+
         /// Read bytes from this file at `offset` into the given slice in asynchronous mode.
         ///
         /// Return the number of bytes read on success.
@@ -531,6 +537,10 @@ mod async_io {
 
     #[async_trait::async_trait(?Send)]
     impl AsyncFileReadWriteVolatile for File {
+        fn raw_fd(&self) -> Option<RawFd> {
+            Some(self.as_raw_fd())
+        }
+
         async fn async_read_at_volatile(
             &self,
             buf: FileVolatileBuf,
@@ -864,6 +874,10 @@ mod async_io {
 
     #[async_trait::async_trait(?Send)]
     impl<T: AsyncFileReadWriteVolatile + ?Sized> AsyncFileReadWriteVolatile for Arc<T> {
+        fn raw_fd(&self) -> Option<RawFd> {
+            <T as AsyncFileReadWriteVolatile>::raw_fd(&**self)
+        }
+
         async fn async_read_at_volatile(
             &self,
             buf: FileVolatileBuf,
