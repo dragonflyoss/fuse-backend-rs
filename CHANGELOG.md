@@ -113,6 +113,15 @@
   anything. A passthrough upper requires `Config::allow_syncfs` and syncs only
   the host filesystem containing that root, not separate filesystems mounted
   beneath it.
+- [373](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/373): `FuseSession::set_splice_write()` applies to
+  `AsyncFuseServing` too, and `FuseDevTask::set_splice_write()` turns it on
+  for a task made by hand. Each request buffer creates two pipes on its first
+  splice and keeps them, so a worker can hold `max_inflight` pairs against
+  `pipe-user-pages-soft`, up to 128 pages each for READs of 128 KiB.
+  `AsyncZeroCopyWriter::async_write_from()` splices on the tokio runtime,
+  where the read it replaces blocks the runtime thread too, and reads with
+  io_uring on tokio-uring. `AsyncFileReadWriteVolatile::raw_fd()` gives the
+  transport the file descriptor.
 - [304](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/304): Give FreeBSD a verification path. The Linux wire-format ABI
   body moves out of `fuse_abi_linux.rs` into a shared `fuse_abi_wire.rs`
   (each per-OS prelude re-exports the libc names the body uses), and a new
