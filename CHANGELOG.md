@@ -306,6 +306,15 @@
   `mount(2)` or fusermount as before. With `set_target_mntns()`, a helper thread mounts and
   unmounts in that namespace, so root no longer needs nsenter and fusermount there.
   `auto_unmount` still takes fusermount.
+- [318](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/318): `UringFuseServing::new_async()` serves zero-copy too. `ZeroCopySource::async_write_to_file()`
+  and `AsyncFileReadWriteVolatile::raw_fd()` let `Reader::async_read_to_at()` move zero-copy
+  data, and the fixed-buffer operations of a request run on the worker's ring while its other
+  requests go on. Copies through memory, for files without a descriptor, still block the worker.
+- [319](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/319): A `StopSignal` sets the stop flag of `FuseDevTask`s and wakes the ones that wait for a request
+  on the tokio runtime. `FuseDevTask::new()` takes one in place of the `Arc<AtomicBool>`, which
+  still works and makes an idle task check the flag every 100ms. `AsyncFuseServing` and the
+  `/dev/fuse` thread of `UringFuseServing::new_async()` stop with a signal, so their idle tasks
+  no longer wake 10 times a second.
 
 ### Changed
 - [330](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/330): `FileSystem::notify_reply()` takes the retrieved data and returns nothing, which
@@ -319,6 +328,24 @@
   pool thread per request.
 - [343](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/343): `InitOut::unused` is now `[u16; 11]`, because the new
   `request_timeout` takes its first two bytes.
+- [386](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/386): `AsyncZeroCopyWriter::async_write_from()` and
+  `AsyncZeroCopyReader::async_read_to()` return `Send` futures, so `AsyncFileSystem` handlers
+  can await them without `unsafe`. `PassthroughFs` drops its `unsafe` wrapper
+  `SendZeroCopyFuture`, and the `unsafe` moves into the server, as a new `unsafe impl Send` for
+  the future of a copy through the file's own asynchronous IO. Off the serving thread, that
+  future only copies through the descriptor, and it aborts the process if it's polled or
+  dropped there while IO that it started on the serving thread is in flight. Implementations of
+  the traits replace `#[async_trait(?Send)]` and the `async fn` with a plain `fn` that returns
+  `Pin<Box<dyn Future<Output = io::Result<usize>> + Send + '_>>`. `#[async_trait]` can't
+  implement that signature (E0195), and the future can't hold the file, which isn't `Send`. Or
+  they use the new defaults, which copy with `write_from()` or `read_to()` through the file's
+  descriptor, blocking the thread, and fail with `EOPNOTSUPP` for a file without one. The
+  server's copies do the same when called or first polled off the serving thread. Off the
+  serving thread, zero-copy IO over a FUSE-over-io_uring ring with `IORING_SETUP_SINGLE_ISSUER`
+  fails with `EEXIST`, and zero-copy IO that moved there after it started aborts the process if
+  the ring refuses that thread's wait for it. `ZeroCopySource` uses `#[async_trait]` instead of
+  `#[async_trait(?Send)]`, so its `async_write_to_file()` future is `Send`, and transports can
+  implement the new `Writer::async_write_from_fd()`.
 - [325](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/325): The `fuse-backend-fusedev` `uring` transport uses io-uring 0.6 instead of 0.5,
   and depends on it only on Linux.
 - [324](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/324): `fuse-backend-core` uses bitflags 2 instead of 1. The flag types (`FsOptions`,
@@ -575,6 +602,11 @@
   them all back, and leaks them if that takes more than a second. A worker that stopped on an
   error while the connection was up freed entries the kernel could still copy requests into. A
   signal that interrupts the worker's `io_uring_enter()` calls no longer stops it.
+- [319](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/319): Dropping a `UringFuseServing` whose mount is busy no longer hangs until the files in the mount
+  close. The unmount leaves such a connection up, and the workers kept waiting for requests. Now
+  the stop signal wakes them through a poll on their rings. Once they have served the requests
+  they took, the last one ends the connection, as closing `/dev/fuse` ends a classic one. An
+  async worker whose entries all wait on handlers no longer checks its stop flag every 100ms.
 - `UringWriter::write_from_at()` fails when the data doesn't fit into the reply body. It counted
   free space in the header slot too, and could read file data past the end of the body.
 - [278](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/278): Treat `EOPNOTSUPP`/`ENOTSUP` and `ENOSYS` from `getxattr` as "not opaque"
@@ -593,6 +625,11 @@
   reader) and writes (`EINVAL`) while an O_DIRECT request runs on the same handle. The O_DIRECT
   request set O_DIRECT on the shared file description under the buffered IO. Now each kind
   waits until the other has left the handle.
+- [381](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/381): With `UringFuseServing::new_async()`, `PassthroughFs` no longer reads the
+  reply of a zero-copy READ inline with `RWF_NOWAIT`. That read has no file descriptor to give
+  the transport, so its data went through the worker's memory file and a fixed-buffer read
+  that blocked the worker. The new `ZeroCopyWriter::prefers_fd()` and `Writer::prefers_fd()`
+  tell a file system when a writer is faster with a file that has a descriptor.
 
 ### Removed
 - [254](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/254): Drop the vestigial `vhost` and `virtio-bindings` dependencies that the
