@@ -229,6 +229,9 @@ pub struct VfsOptions {
     ///
     /// The default set leaves out `FsOptions::HAS_SYNCFS`, because once it is negotiated every
     /// `sync(2)` on the system waits for the server. Add it to have `syncfs(2)` reach the mounts.
+    /// On Linux and FreeBSD it includes `FsOptions::SETXATTR_EXT`. That option only adds the flags
+    /// of setxattr requests to `Context::setxattr_flags`, so a backend that ignores them works as
+    /// before.
     pub out_opts: FsOptions,
     /// Declaration of ID mapping, in the format (internal ID, external ID, range).
     /// For example, (0, 1, 65536) represents mapping the external UID/GID range of `1~65536`
@@ -298,7 +301,8 @@ impl Default for VfsOptions {
             | FsOptions::CREATE_SUPP_GROUP
             | FsOptions::DIRECT_IO_ALLOW_MMAP
             | FsOptions::HAS_EXPIRE_ONLY
-            | FsOptions::PERFILE_DAX;
+            | FsOptions::PERFILE_DAX
+            | FsOptions::SETXATTR_EXT;
         #[cfg(target_os = "macos")]
         let out_opts = FsOptions::ASYNC_READ | FsOptions::BIG_WRITES | FsOptions::ATOMIC_O_TRUNC;
         VfsOptions {
@@ -1671,6 +1675,9 @@ mod tests {
         let out_opts = opts.out_opts;
         // SYNCFS makes every sync(2) wait for the server, so it is opt-in.
         assert!(!out_opts.contains(FsOptions::HAS_SYNCFS));
+        // SETXATTR_EXT changes only the layout of setxattr requests.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        assert!(out_opts.contains(FsOptions::SETXATTR_EXT));
 
         assert!(opts.no_open);
         assert!(opts.no_opendir);
