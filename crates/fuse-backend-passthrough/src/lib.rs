@@ -546,6 +546,11 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     /// when `Config::allow_direct_io` is false, because the kernel opens the backing file with the
     /// client's `O_DIRECT`.
     ///
+    /// With `Config::passthrough_direct_writes`, `seal_size` doesn't turn it off, because files
+    /// opened for writing then send their writes to the daemon. The cache policies and
+    /// `allow_direct_io` still do, because read-only opens still pass reads through, and every
+    /// passthrough open opens the backing file with the client's `O_DIRECT`.
+    ///
     /// Registering a backing file needs `CAP_SYS_ADMIN`, and a host file on a stacked file system
     /// such as overlayfs needs `Server::set_max_stack_depth(2)`. Otherwise the kernel rejects the
     /// registration, and the open fails.
@@ -2160,20 +2165,8 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn test_kernel_passthrough_cache_always() {
+    fn test_kernel_passthrough_open_options() {
         let tmpdir = TempDir::new().expect("Cannot create temporary directory.");
-        let fs_cfg = Config {
-            do_import: false,
-            cache_policy: CachePolicy::Always,
-            root_dir: tmpdir.as_path().to_string_lossy().to_string(),
-            ..Default::default()
-        };
-        let mut fs = PassthroughFs::<()>::new(fs_cfg).unwrap();
-        fs.set_backing_files(Arc::new(OneIdFiles));
-        fs.import().unwrap();
-        fs.init(FsOptions::PASSTHROUGH).unwrap();
-
-        // The kernel fails a passthrough open that also has KEEP_CACHE.
         let ctx = Context::default();
         let createin = CreateIn {
             flags: libc::O_CREAT as u32 | libc::O_RDWR as u32,
@@ -2181,19 +2174,51 @@ mod tests {
             umask: 0,
             fuse_flags: 0,
         };
-        let name = CString::new("file").unwrap();
-        let (entry, _, opts, id) = fs.create(&ctx, ROOT_ID, &name, createin).unwrap();
-        assert_eq!(id, Some(1));
-        assert_eq!(opts, OpenOptions::PASSTHROUGH);
-        let (_, opts, id) = fs
-            .open(&ctx, entry.inode, libc::O_RDONLY as u32, 0)
-            .unwrap();
-        assert_eq!(id, Some(1));
-        assert_eq!(opts, OpenOptions::PASSTHROUGH);
+        let tmpfilein = CreateIn {
+            flags: (libc::O_RDWR | libc::O_TMPFILE) as u32,
+            ..createin
+        };
+        for (passthrough_direct_writes, read_only, writable) in [
+            (false, OpenOptions::PASSTHROUGH, OpenOptions::PASSTHROUGH),
+            (
+                true,
+                OpenOptions::PASSTHROUGH | OpenOptions::NOFLUSH,
+                OpenOptions::PASSTHROUGH
+                    | OpenOptions::DIRECT_IO
+                    | OpenOptions::PARALLEL_DIRECT_WRITES,
+            ),
+        ] {
+            let fs_cfg = Config {
+                do_import: false,
+                // The kernel fails a passthrough open that also has KEEP_CACHE.
+                cache_policy: CachePolicy::Always,
+                passthrough_direct_writes,
+                root_dir: tmpdir.as_path().to_string_lossy().to_string(),
+                ..Default::default()
+            };
+            let mut fs = PassthroughFs::<()>::new(fs_cfg).unwrap();
+            fs.set_backing_files(Arc::new(OneIdFiles));
+            fs.import().unwrap();
+            fs.init(FsOptions::PASSTHROUGH).unwrap();
 
-        // Directories don't pass through and keep the cache flags.
-        let (_, opts) = fs.opendir(&ctx, ROOT_ID, libc::O_RDONLY as u32).unwrap();
-        assert_eq!(opts, OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR);
+            let name = CString::new(format!("file-{passthrough_direct_writes}")).unwrap();
+            let (entry, _, opts, id) = fs.create(&ctx, ROOT_ID, &name, createin).unwrap();
+            assert_eq!((opts, id), (writable, Some(1)));
+            for (flags, want) in [
+                (libc::O_RDONLY, read_only),
+                (libc::O_WRONLY, writable),
+                (libc::O_RDWR, writable),
+            ] {
+                let (_, opts, id) = fs.open(&ctx, entry.inode, flags as u32, 0).unwrap();
+                assert_eq!((opts, id), (want, Some(1)), "flags {flags:#o}");
+            }
+            let (_, _, opts, id) = fs.tmpfile(&ctx, ROOT_ID, tmpfilein).unwrap();
+            assert_eq!((opts, id), (writable, Some(1)));
+
+            // Directories don't pass through and keep the cache flags.
+            let (_, opts) = fs.opendir(&ctx, ROOT_ID, libc::O_RDONLY as u32).unwrap();
+            assert_eq!(opts, OpenOptions::KEEP_CACHE | OpenOptions::CACHE_DIR);
+        }
     }
 
     #[test]
@@ -2359,11 +2384,19 @@ mod tests {
                 ..base.clone()
             },
         ] {
-            let mut fs = PassthroughFs::<()>::new(cfg).unwrap();
-            fs.set_backing_files(Arc::new(UnusedFiles));
-            fs.import().unwrap();
-            let opts = fs.init(FsOptions::PASSTHROUGH).unwrap();
-            assert!(!opts.contains(FsOptions::PASSTHROUGH));
+            for passthrough_direct_writes in [false, true] {
+                // Writes reach the size check when the daemon serves them.
+                let enabled = cfg.seal_size && passthrough_direct_writes;
+                let mut fs = PassthroughFs::<()>::new(Config {
+                    passthrough_direct_writes,
+                    ..cfg.clone()
+                })
+                .unwrap();
+                fs.set_backing_files(Arc::new(UnusedFiles));
+                fs.import().unwrap();
+                let opts = fs.init(FsOptions::PASSTHROUGH).unwrap();
+                assert_eq!(opts.contains(FsOptions::PASSTHROUGH), enabled, "{cfg:?}");
+            }
         }
     }
 

@@ -113,6 +113,11 @@ const FOPEN_NONSEEKABLE: u32 = 4;
 /// filesystem drivers can build open replies uniformly.
 const FOPEN_CACHE_DIR: u32 = 8;
 
+/// An upstream FUSE protocol value (from `fuse_kernel.h`, Linux 5.16) that
+/// macFUSE doesn't define, so shared drivers can build open replies the
+/// same way on every OS.
+const FOPEN_NOFLUSH: u32 = 1 << 5;
+
 /// An upstream FUSE protocol value (from `fuse_kernel.h`, Linux 6.2) that
 /// macFUSE doesn't define, so shared drivers can build open replies the
 /// same way on every OS.
@@ -141,6 +146,9 @@ bitflags! {
 
         /// Indicate that the lookup reply is for a directory cache.
         const CACHE_DIR = FOPEN_CACHE_DIR;
+
+        /// Don't send FLUSH on close (Linux 5.16; macFUSE doesn't define it).
+        const NOFLUSH = FOPEN_NOFLUSH;
 
         /// Allow concurrent direct writes on the same inode (Linux 6.2; macFUSE
         /// doesn't define it).

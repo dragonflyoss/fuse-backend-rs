@@ -248,6 +248,44 @@ pub struct Config {
     ///
     /// The default is `false`.
     pub allow_syncfs: bool,
+
+    /// Whether files opened for writing pass only their mmap through to the backing file when
+    /// kernel passthrough is on, see `PassthroughFs::set_backing_files()`. Their opens get
+    /// `OpenOptions::DIRECT_IO` and `PARALLEL_DIRECT_WRITES` along with `PASSTHROUGH`, so the
+    /// kernel sends their reads and writes to the daemon, which then allocates the host memory
+    /// or blocks that writes take. A shared mmap still writes the backing file directly, and its
+    /// first write to a hole allocates for the writer, see `preallocate`. Read-only opens pass
+    /// reads and mmap through as before, and get `OpenOptions::NOFLUSH`, because they have
+    /// nothing to flush.
+    ///
+    /// A shared mmap can't change the size of a file, so with this option `seal_size` no longer
+    /// turns passthrough off.
+    ///
+    /// The default is `false`.
+    pub passthrough_direct_writes: bool,
+
+    /// Whether to keep regular files free of holes on Linux by allocating the host space they
+    /// grow into. Before a truncate grows a file, or a write, copy or allocation starts past its
+    /// end, the daemon allocates the space from the old end on. After a copy, it allocates the
+    /// holes that the copy brought along. It serves a punched hole by writing zeros over the
+    /// range, up to the end of the file, which keeps the space but costs as much as writing the
+    /// range. It fails `FALLOC_FL_INSERT_RANGE`, which inserts a hole and which the Linux client
+    /// never sends, with `EOPNOTSUPP`. Holes that a host file already has stay, and so do holes
+    /// from writes that pass through to a backing file without `passthrough_direct_writes`, since
+    /// those don't reach the daemon. A write that races a truncate of the same file can leave one
+    /// too, because the kernel takes no inode lock for an `O_TRUNC` open and drops it before an
+    /// async direct write reaches the daemon.
+    ///
+    /// With `passthrough_direct_writes`, a shared mmap of a backing file then never faults in
+    /// space that the daemon didn't allocate. On tmpfs that charges the memory of a file to the
+    /// daemon's memory cgroup. On a disk file system a write fault can't fail for lack of space,
+    /// unless the file system copies on write, as btrfs does and XFS does for shared extents.
+    /// There the zeros for a punched hole can also fail with `ENOSPC` partway. Files can't be
+    /// sparse, and a truncate that grows a file fails when the space isn't there. On a host file
+    /// system without `fallocate(2)`, every request that grows a file fails with `EOPNOTSUPP`.
+    ///
+    /// The default is `false`.
+    pub preallocate: bool,
 }
 
 impl Default for Config {
@@ -276,6 +314,8 @@ impl Default for Config {
             uring_zero_copy: false,
             allow_idmap: false,
             allow_syncfs: false,
+            passthrough_direct_writes: false,
+            preallocate: false,
         }
     }
 }

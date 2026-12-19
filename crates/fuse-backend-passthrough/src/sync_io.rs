@@ -13,6 +13,8 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::mem::{self, size_of, ManuallyDrop};
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -502,26 +504,79 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
             }
             _ => {}
         };
+        // Kernel passthrough rejects the zero-copy option.
+        if backing_id.is_some() {
+            opts = self.passthrough_options(flags);
+        } else {
+            opts |= zero_copy;
+        }
         // Writes go to the host file at their own offsets, and no per-file state needs them in
         // order, so the kernel may send direct writes to one file concurrently.
         opts.set(
             OpenOptions::PARALLEL_DIRECT_WRITES,
             opts.contains(OpenOptions::DIRECT_IO),
         );
-        // A passthrough open gets no other option. The kernel fails one with `KEEP_CACHE`, and
-        // the backing file has its own page cache anyway. `DIRECT_IO` would send reads and writes
-        // through the daemon. The kernel opens the backing file with the client's open flags, so
-        // an O_DIRECT open still does direct IO on the host. Changing O_DIRECT later with fcntl()
-        // only reaches the backing file for async IO, which carries the flag per call.
-        if backing_id.is_some() {
-            opts = OpenOptions::PASSTHROUGH;
-        }
-        // Kernel passthrough serves the IO itself, without the daemon.
-        if backing_id.is_none() {
-            opts |= zero_copy;
-        }
 
         Ok((Some(handle), opts, backing_id))
+    }
+
+    /// The options of an open with `flags` that passes through to a backing file. The kernel
+    /// fails a passthrough open with any option but `DIRECT_IO`, `PARALLEL_DIRECT_WRITES` and
+    /// `NOFLUSH`, and the backing file has its own page cache anyway. With
+    /// `Config::passthrough_direct_writes`, opens for writing get `DIRECT_IO`, which sends reads
+    /// and writes through the daemon and only mmap to the backing file, and read-only opens get
+    /// `NOFLUSH`.
+    ///
+    /// The kernel opens the backing file with the client's open flags, so an O_DIRECT open still
+    /// does direct IO on the host. Changing O_DIRECT later with fcntl() only reaches the backing
+    /// file for async IO, which carries the flag per call.
+    fn passthrough_options(&self, flags: u32) -> OpenOptions {
+        if !self.cfg.passthrough_direct_writes {
+            OpenOptions::PASSTHROUGH
+        } else if flags & libc::O_ACCMODE as u32 == libc::O_RDONLY as u32 {
+            OpenOptions::PASSTHROUGH | OpenOptions::NOFLUSH
+        } else {
+            OpenOptions::PASSTHROUGH | OpenOptions::DIRECT_IO
+        }
+    }
+
+    /// Whether `Config::preallocate` is on, which only Linux supports.
+    pub(super) fn preallocates(&self) -> bool {
+        cfg!(target_os = "linux") && self.cfg.preallocate
+    }
+
+    /// With `Config::preallocate`, allocate the holes in the part of the file behind `fd` that
+    /// `range` picks from its size, without changing the size.
+    fn preallocate(&self, fd: RawFd, range: impl FnOnce(u64) -> Range<u64>) -> io::Result<()> {
+        if !self.preallocates() {
+            return Ok(());
+        }
+        let range = range(fsops::stat_fd(&fd, None)?.st_size as u64);
+        if !range.is_empty() {
+            fsops::fallocate64(
+                fd,
+                os_compat::FALLOC_FL_KEEP_SIZE as u32,
+                range.start,
+                range.end - range.start,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Write zeros over `offset..offset + length` of `file`, up to its end, so that the range
+    /// reads as zeros and keeps its space.
+    fn write_zeros(file: &File, offset: u64, length: u64) -> io::Result<()> {
+        static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+        let end = offset
+            .saturating_add(length)
+            .min(fsops::stat_fd(file, None)?.st_size as u64);
+        let mut pos = offset;
+        while pos < end {
+            let len = (end - pos).min(ZEROS.len() as u64) as usize;
+            file.write_all_at(&ZEROS[..len], pos)?;
+            pos += len as u64;
+        }
+        Ok(())
     }
 
     /// The option that asks for FUSE-over-io_uring zero-copy on a file opened
@@ -569,19 +624,16 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
             CachePolicy::Always => opts |= OpenOptions::KEEP_CACHE,
             _ => {}
         };
-        // Like in `do_open()`, direct writes may run concurrently, and a passthrough open
-        // gets no other option.
+        if backing_id.is_some() {
+            opts = self.passthrough_options(flags);
+        } else {
+            opts |= zero_copy;
+        }
+        // Like in `do_open()`, direct writes may run concurrently.
         opts.set(
             OpenOptions::PARALLEL_DIRECT_WRITES,
             opts.contains(OpenOptions::DIRECT_IO),
         );
-        if backing_id.is_some() {
-            opts = OpenOptions::PASSTHROUGH;
-        }
-        // Kernel passthrough serves the IO itself, without the daemon.
-        if backing_id.is_none() {
-            opts |= zero_copy;
-        }
 
         (entry, ret_handle, opts, backing_id)
     }
@@ -702,6 +754,11 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
         if self.seal_size.load(Ordering::Relaxed) {
             let st = fsops::stat_fd(&fd, None)?;
             self.seal_size_check(Opcode::Write, st.st_size as u64, offset, size as u64, 0)?;
+        }
+        // A write past the end of the file leaves a hole up to `offset`. An empty one doesn't
+        // grow the file.
+        if size != 0 {
+            self.preallocate(fd.as_raw_fd(), |size| size..offset)?;
         }
 
         // Cap restored when _killpriv is dropped
@@ -829,13 +886,14 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         self.passthrough.store(false, Ordering::Relaxed);
         if self.kernel_passthrough.is_some() && capable.contains(FsOptions::PASSTHROUGH) {
             // The kernel ignores FUSE_PASSTHROUGH along with FUSE_WRITEBACK_CACHE, and needs open
-            // requests to get the backing ids. Passthrough writes skip the seal_size check. The
-            // Never and Metadata cache policies want FOPEN_DIRECT_IO, which passthrough opens drop.
-            // The kernel opens the backing file with the client's O_DIRECT, which
+            // requests to get the backing ids. Passthrough writes skip the seal_size check, unless
+            // passthrough_direct_writes sends them to the daemon. The Never and Metadata cache
+            // policies want FOPEN_DIRECT_IO, which passthrough opens drop, at least the read-only
+            // ones. The kernel opens the backing file with the client's O_DIRECT, which
             // allow_direct_io = false would filter out.
             if self.writeback.load(Ordering::Relaxed)
                 || self.no_open.load(Ordering::Relaxed)
-                || self.seal_size.load(Ordering::Relaxed)
+                || (self.seal_size.load(Ordering::Relaxed) && !self.cfg.passthrough_direct_writes)
                 || !self.cfg.allow_direct_io
                 || matches!(
                     self.cfg.cache_policy,
@@ -1374,18 +1432,19 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
                 None
             };
 
-            // Safe because this doesn't modify any memory and we check the return value.
-            let res = match data {
-                Data::Handle(ref h) => unsafe {
-                    libc::ftruncate(h.borrow_fd().as_raw_fd(), attr.st_size)
-                },
+            let f;
+            let fd = match data {
+                Data::Handle(ref h) => h.borrow_fd().as_raw_fd(),
                 _ => {
                     // There is no `ftruncateat` so we need to get a new fd and truncate it.
-                    let f = self.open_inode(inode, libc::O_NONBLOCK | libc::O_RDWR)?;
-                    unsafe { libc::ftruncate(f.as_raw_fd(), attr.st_size) }
+                    f = self.open_inode(inode, libc::O_NONBLOCK | libc::O_RDWR)?;
+                    f.as_raw_fd()
                 }
             };
-            if res < 0 {
+            // A truncate that grows the file leaves a hole up to the new size.
+            self.preallocate(fd, |size| size..attr.st_size.max(0) as u64)?;
+            // Safe because this doesn't modify any memory and we check the return value.
+            if unsafe { libc::ftruncate(fd, attr.st_size) } < 0 {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -1771,6 +1830,36 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
             )?;
         }
 
+        if self.preallocates() {
+            // Punching a hole and allocating it again would leave a hole in between, where a
+            // fault through a shared mmap allocates for the client, so write zeros instead.
+            if mode == (os_compat::FALLOC_FL_PUNCH_HOLE | os_compat::FALLOC_FL_KEEP_SIZE) as u32 {
+                // Like fallocate(), fail with EBADF on a handle that isn't open for writing.
+                // SAFETY: fcntl() doesn't touch memory, and `data` keeps the fd open.
+                let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+                if fd_flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if fd_flags & libc::O_ACCMODE == libc::O_RDONLY {
+                    return Err(ebadf());
+                }
+                // pwrite() on the handle's fd would append with O_APPEND, and O_DIRECT needs an
+                // aligned buffer, so write through an fd of our own. It's write-only, since the
+                // file may deny reading.
+                let file = self.open_inode(inode, libc::O_WRONLY)?;
+                return Self::write_zeros(&file, offset, length);
+            }
+            // An inserted range is a hole. The Linux client never sends this mode.
+            if mode & os_compat::FALLOC_FL_INSERT_RANGE as u32 != 0 {
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
+        }
+        // An allocation that grows the file past `offset` leaves a hole up to it. Collapsing a
+        // range never grows the file, and fails past its end.
+        let no_growth = os_compat::FALLOC_FL_KEEP_SIZE | os_compat::FALLOC_FL_COLLAPSE_RANGE;
+        if mode & no_growth as u32 == 0 {
+            self.preallocate(fd.as_raw_fd(), |size| size..offset)?;
+        }
         fsops::fallocate64(fd.as_raw_fd(), mode, offset, length)
     }
 
@@ -1827,15 +1916,25 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         // The WriteOut reply reports the copied length as a u32, so never ask
         // for more than can be answered; the kernel re-requests the remainder.
         let len = len.min(u32::MAX as u64) as usize;
+        let fd_out = data_out.get_file().as_raw_fd();
+        // A copy past the end of the destination leaves a hole up to `offset_out`.
+        if len != 0 {
+            self.preallocate(fd_out, |size| size..offset_out)?;
+        }
 
         let copied = fsops::copy_file_range(
             data_in.get_file().as_raw_fd(),
             offset_in,
-            data_out.get_file().as_raw_fd(),
+            fd_out,
             offset_out,
             len,
             flags,
         )?;
+        // XFS and btrfs share the source's extents, so a hole there becomes one here until this
+        // allocates it. tmpfs copies the data.
+        self.preallocate(fd_out, |size| {
+            offset_out..offset_out.saturating_add(copied as u64).min(size)
+        })?;
         Ok(copied as u32)
     }
 }
@@ -2966,6 +3065,127 @@ mod tests {
         assert_eq!(att.st_size, 8192);
         // suid/sgid not dropped
         assert_eq!(att.st_mode, 0o106777);
+    }
+
+    // With `Config::preallocate`, no request leaves a hole below the end of a file. The test
+    // runs in the temporary directory and on tmpfs.
+    #[test]
+    fn test_preallocate() {
+        use std::os::unix::fs::MetadataExt;
+        const K: u64 = 64 << 10;
+
+        let mut sources = vec![TempDir::new().unwrap()];
+        let shm_is_tmpfs = std::fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
+            mounts
+                .lines()
+                .any(|m| m.split(' ').skip(1).take(2).eq(["/dev/shm", "tmpfs"]))
+        });
+        if shm_is_tmpfs {
+            sources.push(TempDir::new_in(Path::new("/dev/shm")).unwrap());
+        } else {
+            eprintln!("test_preallocate: /dev/shm isn't tmpfs, skipping tmpfs");
+        }
+        for source in sources {
+            let fs = PassthroughFs::<()>::new(Config {
+                root_dir: source.as_path().to_str().unwrap().to_string(),
+                preallocate: true,
+                ..Default::default()
+            })
+            .unwrap();
+            fs.import().unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            let ctx = prepare_context();
+            let args = CreateIn {
+                flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                mode: 0o644,
+                umask: 0,
+                fuse_flags: 0,
+            };
+            let name = CString::new("file").unwrap();
+            let (entry, handle, _, _) = fs.create(&ctx, ROOT_ID, &name, args).unwrap();
+            let (inode, handle) = (entry.inode, handle.unwrap());
+            let path = source.as_path().join("file");
+            let check = |what: &str, size: u64| {
+                let md = std::fs::metadata(&path).unwrap();
+                assert_eq!(md.len(), size, "{what} in {:?}", source.as_path());
+                // st_blocks counts 512-byte units.
+                let allocated = md.blocks() * 512;
+                assert!(
+                    allocated >= size,
+                    "{what} left a hole in {:?}: {allocated} of {size} bytes allocated",
+                    source.as_path()
+                );
+            };
+
+            let mut attr = entry.attr;
+            attr.st_size = K as i64;
+            fs.setattr(&ctx, inode, attr, Some(handle), SetattrValid::SIZE)
+                .unwrap();
+            check("a truncate", K);
+            attr.st_size = 2 * K as i64;
+            fs.setattr(&ctx, inode, attr, None, SetattrValid::SIZE)
+                .unwrap();
+            check("a truncate without a handle", 2 * K);
+
+            // `MemReader` writes its bytes at the same offsets of the file.
+            let mut r = MemReader(vec![1; 4 * K as usize]);
+            fs.write(
+                &ctx,
+                inode,
+                handle,
+                &mut r,
+                K as u32,
+                3 * K,
+                None,
+                false,
+                0,
+                0,
+            )
+            .unwrap();
+            check("a write", 4 * K);
+            // A file made on the host keeps its holes, but a copy of one doesn't, also where
+            // the file system shares the extents.
+            let sparse = CString::new("sparse").unwrap();
+            std::fs::File::create(source.as_path().join("sparse"))
+                .and_then(|f| f.set_len(K))
+                .unwrap();
+            let sparse = fs.lookup(&ctx, ROOT_ID, &sparse).unwrap().inode;
+            let (src, _, _) = fs.open(&ctx, sparse, libc::O_RDONLY as u32, 0).unwrap();
+            fs.copy_file_range(&ctx, sparse, src.unwrap(), 0, inode, handle, 5 * K, K, 0)
+                .unwrap();
+            check("a copy", 6 * K);
+            fs.fallocate(&ctx, inode, handle, 0, 7 * K, K).unwrap();
+            check("an allocation", 8 * K);
+
+            // A punched hole reads as zeros and keeps its space. The file doesn't grow when the
+            // range goes past its end, or when the handle appends.
+            let punch = os_compat::FALLOC_FL_PUNCH_HOLE | os_compat::FALLOC_FL_KEEP_SIZE;
+            let blocks = std::fs::metadata(&path).unwrap().blocks();
+            let flags = (libc::O_RDWR | libc::O_APPEND) as u32;
+            let (append, _, _) = fs.open(&ctx, inode, flags, 0).unwrap();
+            fs.fallocate(&ctx, inode, append.unwrap(), punch as u32, 3 * K, 6 * K)
+                .unwrap();
+            check("a punched hole", 8 * K);
+            assert_eq!(std::fs::metadata(&path).unwrap().blocks(), blocks);
+            let data = std::fs::read(&path).unwrap();
+            assert_eq!(data[3 * K as usize..], [0; 5 * K as usize]);
+            // A handle that isn't open for writing can't punch one.
+            let (rdonly, _, _) = fs.open(&ctx, inode, libc::O_RDONLY as u32, 0).unwrap();
+            let err = fs
+                .fallocate(&ctx, inode, rdonly.unwrap(), punch as u32, 0, K)
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+
+            // An inserted range would be a hole.
+            let insert = os_compat::FALLOC_FL_INSERT_RANGE as u32;
+            let err = fs.fallocate(&ctx, inode, handle, insert, 0, K).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
+
+            attr.st_size = K as i64;
+            fs.setattr(&ctx, inode, attr, Some(handle), SetattrValid::SIZE)
+                .unwrap();
+            check("a shrink", K);
+        }
     }
 
     #[test]

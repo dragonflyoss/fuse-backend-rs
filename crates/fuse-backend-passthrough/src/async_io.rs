@@ -1160,10 +1160,15 @@ impl<S: BitmapSlice + Send + Sync + 'static> AsyncFileSystem for PassthroughFs<S
         // with `do_write()` from its page-aligned buffer, which needs no
         // bounce buffer, see `write_on_pool()`. `do_write()` drops and
         // restores CAP_FSETID on the pool thread, with no `.await` in between.
+        // With `Config::preallocate`, a write past the end of the file is relayed too, because
+        // `do_write()` first allocates the hole it would leave, which can take long.
         let direct = self.is_direct_io(flags);
-        let relay = direct
-            || (self.killpriv_v2.load(Ordering::Relaxed) && fuse_flags & WRITE_KILL_PRIV != 0);
         let data = self.get_data(handle, inode, libc::O_RDWR)?;
+        let relay = direct
+            || (self.killpriv_v2.load(Ordering::Relaxed) && fuse_flags & WRITE_KILL_PRIV != 0)
+            || (self.preallocates()
+                && size != 0
+                && offset > fsops::stat_fd(data.get_file(), None)?.st_size as u64);
         // With no_open every request opens a file of its own, which needs no gate.
         let _gate = if direct && !self.no_open.load(Ordering::Relaxed) {
             Some(IoGate::enter(&data, true).await)
@@ -2764,6 +2769,62 @@ mod tests {
         });
 
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+    }
+
+    // With `Config::preallocate`, `async_write()` relays a write past the end of the file to
+    // `do_write()`, which allocates the hole it would leave, with and without the thread pool.
+    #[test]
+    fn test_async_write_preallocates() {
+        use std::os::unix::fs::MetadataExt;
+
+        for pool in [false, true] {
+            let source = TempDir::new().unwrap();
+            let fs = PassthroughFs::<()>::new_shared(Config {
+                root_dir: source.as_path().to_str().unwrap().to_string(),
+                preallocate: true,
+                ..Default::default()
+            })
+            .unwrap();
+            fs.import().unwrap();
+            fs.init(FsOptions::all()).unwrap();
+            fs.enable_async_thread_pool(pool);
+            let ctx = prepare_context();
+            let path = source.as_path().join("testfile");
+            std::fs::write(&path, b"").unwrap();
+            let name = CString::new("testfile").unwrap();
+
+            async_runtime::block_on(async {
+                let entry = fs.async_lookup(&ctx, ROOT_ID, &name).await.unwrap();
+                let (handle, _, _) = fs
+                    .async_open(&ctx, entry.inode, libc::O_RDWR as u32, 0)
+                    .await
+                    .unwrap();
+                // `MemReader` writes its bytes at the same offsets of the file.
+                let mut r = MemReader(vec![1; 2 * 4096]);
+                fs.async_write(
+                    &ctx,
+                    entry.inode,
+                    handle.unwrap(),
+                    &mut r,
+                    4096,
+                    4096,
+                    None,
+                    false,
+                    0,
+                    0,
+                )
+                .await
+                .unwrap();
+            });
+
+            let md = std::fs::metadata(&path).unwrap();
+            assert_eq!(md.len(), 8192);
+            assert!(
+                md.blocks() * 512 >= 8192,
+                "pool {pool}: {} blocks",
+                md.blocks()
+            );
+        }
     }
 
     // Exercise the blocking thread pool path: the file system is created

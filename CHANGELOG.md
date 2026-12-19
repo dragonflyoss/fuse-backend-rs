@@ -32,6 +32,17 @@
   directly by the fusedev build script.
 
 ### Added
+- [396](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/396): `passthrough::Config::passthrough_direct_writes` answers the passthrough opens of
+  files opened for writing with `DIRECT_IO` as well (Linux 6.9), so the kernel sends their reads
+  and writes to the daemon and only their mmap goes to the backing file. Since every write
+  reaches the daemon, passthrough works with `seal_size` in this mode. Read-only passthrough
+  opens get the new `OpenOptions::NOFLUSH` (`FOPEN_NOFLUSH`, protocol 7.35, Linux 5.16) in this
+  mode, so closing them skips the FLUSH round trip.
+- [396](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/396): `passthrough::Config::preallocate` makes `PassthroughFs` allocate the space that
+  a file grows into and the holes that a copy brings along, and write zeros for a punched hole,
+  on Linux. With `passthrough_direct_writes`, a shared mmap of a backing file then never faults
+  in space the daemon didn't allocate, so on tmpfs the memory goes to the daemon's memory
+  cgroup.
 - [371](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/371): `FuseSession::set_splice_write()` makes the Linux
   channels send READ replies with `splice(2)` when the file system serves the
   data from a file through `ZeroCopyWriter::write_from()`, as `PassthroughFs`

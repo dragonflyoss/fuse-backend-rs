@@ -99,6 +99,9 @@ const FOPEN_CACHE_DIR: u32 = 8;
 /// the file is stream-like (no file position at all)
 const FOPEN_STREAM: u32 = 16;
 
+/// Don't flush on close (protocol 7.35).
+const FOPEN_NOFLUSH: u32 = 1 << 5;
+
 /// Allow concurrent direct writes on the same inode (protocol 7.38).
 const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;
 
@@ -123,6 +126,10 @@ bitflags! {
         const CACHE_DIR = FOPEN_CACHE_DIR;
         /// the file is stream-like (no file position at all)
         const STREAM = FOPEN_STREAM;
+        /// Let a close of this file return without sending FLUSH (Linux 5.16), so the server
+        /// can't fail the close or drop the POSIX locks of the closing lock owner. The kernel
+        /// ignores the flag with `FsOptions::WRITEBACK_CACHE`.
+        const NOFLUSH = FOPEN_NOFLUSH;
         /// Let the kernel send direct writes to this file concurrently, under a shared inode
         /// lock. Appends and writes past the end of the file still take it exclusively. The
         /// kernel ignores the flag without `DIRECT_IO`.
@@ -1738,6 +1745,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BackingMap, padding), 8);
         assert_eq!(FsOptions::PASSTHROUGH.bits(), 1 << 37);
         assert_eq!(OpenOptions::PASSTHROUGH.bits(), 1 << 7);
+        assert_eq!(OpenOptions::NOFLUSH.bits(), 1 << 5);
     }
 
     #[test]
