@@ -229,6 +229,9 @@ pub struct VfsOptions {
     ///
     /// The default set leaves out `FsOptions::HAS_SYNCFS`, because once it is negotiated every
     /// `sync(2)` on the system waits for the server. Add it to have `syncfs(2)` reach the mounts.
+    ///
+    /// init() keeps `FsOptions::ASYNC_DIO` only along with the writeback cache. ASYNC_DIO makes
+    /// the kernel fail a short direct write with EIO, so remove it if callers need the short count.
     pub out_opts: FsOptions,
     /// Declaration of ID mapping, in the format (internal ID, external ID, range).
     /// For example, (0, 1, 65536) represents mapping the external UID/GID range of `1~65536`
@@ -1770,6 +1773,32 @@ mod tests {
         let opts = vfs.options();
         assert!(!opts.no_writeback);
         assert!(opts.no_open);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn test_vfs_init_async_dio() {
+        let offered = FsOptions::ASYNC_DIO | FsOptions::WRITEBACK_CACHE;
+        assert_eq!(Vfs::default().init(offered).unwrap(), offered);
+        let vfs = Vfs::new(VfsOptions {
+            no_writeback: true,
+            ..Default::default()
+        });
+        assert!(vfs.init(offered).unwrap().is_empty());
+
+        // So do a kernel without the writeback cache and negotiated passthrough.
+        assert!(Vfs::default()
+            .init(FsOptions::ASYNC_DIO)
+            .unwrap()
+            .is_empty());
+        let vfs = Vfs::new(VfsOptions {
+            out_opts: VfsOptions::default().out_opts | FsOptions::PASSTHROUGH,
+            ..Default::default()
+        });
+        assert_eq!(
+            vfs.init(offered | FsOptions::PASSTHROUGH).unwrap(),
+            FsOptions::PASSTHROUGH
+        );
     }
 
     #[test]

@@ -308,6 +308,9 @@
   `auto_unmount` still takes fusermount.
 
 ### Changed
+- [398](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/398): `Vfs` negotiates `ASYNC_DIO` only along with the writeback cache, so
+  `no_writeback` and kernel passthrough turn it off. Without the cache, `PassthroughFs` appended
+  the concurrent chunks of a large O_APPEND direct write out of order.
 - [330](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/330): `FileSystem::notify_reply()` takes the retrieved data and returns nothing, which
   breaks file systems that implement it. `NotifyInvalEntryOut::padding` is now `flags`, as in the
   kernel.

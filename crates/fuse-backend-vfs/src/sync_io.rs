@@ -197,6 +197,12 @@ impl FileSystem for Vfs {
         n_opts.in_opts = opts;
 
         n_opts.out_opts &= opts;
+        // Without the writeback cache, file systems append O_APPEND writes themselves, so the
+        // chunks of a large direct write that ASYNC_DIO sends concurrently land out of order.
+        #[cfg(not(target_os = "macos"))]
+        if !n_opts.out_opts.contains(FsOptions::WRITEBACK_CACHE) {
+            n_opts.out_opts.remove(FsOptions::ASYNC_DIO);
+        }
         self.opts.store(Arc::new(n_opts));
         {
             // Serialize mount operations. Do not expect poisoned lock here.
