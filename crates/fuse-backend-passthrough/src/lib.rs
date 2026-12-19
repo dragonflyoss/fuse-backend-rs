@@ -1651,7 +1651,19 @@ mod tests {
         };
         let fs = PassthroughFs::<()>::new(fs_cfg).unwrap();
         fs.import().unwrap();
-        let mirrored = FsOptions::CREATE_SUPP_GROUP | FsOptions::DIRECT_IO_ALLOW_MMAP;
+        let mut mirrored = FsOptions::CREATE_SUPP_GROUP
+            | FsOptions::DIRECT_IO_ALLOW_MMAP
+            | FsOptions::ASYNC_READ
+            | FsOptions::BIG_WRITES;
+        // macOS leaves these out, like the Vfs defaults. See init() for why ASYNC_DIO stays off.
+        #[cfg(not(target_os = "macos"))]
+        {
+            mirrored |= FsOptions::MAX_PAGES | FsOptions::PARALLEL_DIROPS;
+            assert!(!fs
+                .init(FsOptions::ASYNC_DIO)
+                .unwrap()
+                .intersects(FsOptions::ASYNC_DIO));
+        }
         assert!(fs.init(mirrored).unwrap().contains(mirrored));
         assert!(!fs.init(FsOptions::empty()).unwrap().intersects(mirrored));
     }

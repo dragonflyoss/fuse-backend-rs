@@ -748,6 +748,72 @@ mod fusedev_tests {
         Ok(())
     }
 
+    /// Counts the WRITE requests the server gets.
+    #[derive(Default)]
+    struct WriteRequests(AtomicUsize);
+
+    impl MetricsHook for WriteRequests {
+        fn collect(&self, ih: &InHeader) {
+            if ih.opcode == Opcode::Write as u32 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn release(&self, _oh: Option<&OutHeader>) {}
+    }
+
+    #[test]
+    #[ignore] // it depends on privileged mode to pass through /dev/fuse
+    fn integration_test_passthrough_big_writes() -> Result<()> {
+        // A PassthroughFs served without a Vfs negotiates MAX_PAGES, so the kernel sends a 1 MiB
+        // write in one WRITE request instead of 256 of 4 KiB.
+        if !running_as_root() {
+            eprintln!("skipping integration_test_passthrough_big_writes: not running as root");
+            return Ok(());
+        }
+        if !kernel_at_least(4, 20) {
+            eprintln!(
+                "skipping integration_test_passthrough_big_writes: kernel {} does not support FUSE_MAX_PAGES (needs >= 4.20)",
+                kernel_release()
+            );
+            return Ok(());
+        }
+
+        let src_dir = TempDir::new().unwrap();
+        let mnt_dir = TempDir::new().unwrap();
+        let fs = PassthroughFs::<()>::new(Config {
+            root_dir: src_dir.as_path().to_str().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = Server::new(fs);
+        let requests = Arc::new(WriteRequests::default());
+        let hook = requests.clone();
+
+        let mut se = FuseSession::new(mnt_dir.as_path(), "big_writes", "", false).unwrap();
+        se.mount().unwrap();
+        let mut ch = se.new_channel().unwrap();
+        let handle = std::thread::spawn(move || {
+            while let Ok(Some((reader, writer))) = ch.get_request() {
+                // Serve until the kernel ends the connection. A command that another test forks
+                // can inherit a file here and FLUSH it at exec, after this test is done.
+                if let Err(e) = server.handle_message(reader, writer, None, Some(&*hook)) {
+                    eprintln!("request failed: {e}");
+                }
+            }
+        });
+
+        let data = vec![0x5a; 1 << 20];
+        let written = std::fs::write(mnt_dir.as_path().join("file"), &data);
+        se.umount().unwrap();
+        handle.join().unwrap();
+
+        written?;
+        assert!(std::fs::read(src_dir.as_path().join("file"))? == data);
+        assert_eq!(requests.0.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
     /// Counts the COPY_FILE_RANGE requests the server gets.
     #[derive(Default)]
     struct CopyRequests(AtomicUsize);

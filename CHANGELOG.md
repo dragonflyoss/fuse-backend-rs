@@ -455,6 +455,10 @@
   and no code in the workspace relied on it.
 
 ### Fixed
+- [397](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/397): A `PassthroughFs` served without a `Vfs` negotiates `ASYNC_READ`, `BIG_WRITES`,
+  `MAX_PAGES` and `PARALLEL_DIROPS` when the kernel offers them, and only the first two on
+  macOS. Without `BIG_WRITES` or `MAX_PAGES` the server set a `max_write` of 4 KiB, so the
+  kernel sent every write in 4 KiB requests.
 - [367](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/367): CREATE and TMPFILE replies carry the `attr_flags` of the file system's `Entry`, like
   the other replies with an entry. Both servers sent 0, so a file created on a
   virtio-fs mount with per-file DAX got DAX only after the kernel evicted its
