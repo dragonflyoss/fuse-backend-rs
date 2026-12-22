@@ -865,7 +865,6 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
     fn destroy(&self) {
         self.handle_map.clear();
-        self.inode_map.clear();
         // `Vfs::umount()` destroys a file system while the connection goes on, so release the
         // backing ids.
         if let Some(kp) = &self.kernel_passthrough {
@@ -873,9 +872,13 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
             self.passthrough.store(false, Ordering::Relaxed);
         }
 
-        if let Err(e) = self.import() {
-            error!("fuse: failed to destroy instance, {:?}", e);
-        };
+        // Re-import the root atomically with the clear: a concurrent lookup must
+        // never observe an empty inode map and allocate a duplicate root inode (the
+        // destroy/lookup race).
+        match self.build_root_inode() {
+            Ok(root) => self.inode_map.reset_with_root(root),
+            Err(e) => error!("fuse: failed to destroy instance, {:?}", e),
+        }
     }
 
     fn statfs(&self, _ctx: &Context, inode: Inode) -> io::Result<statvfs64> {

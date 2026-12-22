@@ -133,11 +133,6 @@ impl InodeMap {
         }
     }
 
-    fn clear(&self) {
-        // Do not expect poisoned lock here, so safe to unwrap().
-        self.inodes.write().unwrap().clear();
-    }
-
     fn get(&self, inode: Inode) -> io::Result<Arc<InodeData>> {
         // Do not expect poisoned lock here, so safe to unwrap().
         self.inodes
@@ -202,6 +197,16 @@ impl InodeMap {
 
     fn insert_locked(inodes: &mut InodeStore, data: Arc<InodeData>) {
         inodes.insert(data);
+    }
+
+    // Atomically replace the whole inode map with a single root inode. Holding the
+    // write lock across clear+insert closes the window where a concurrent lookup
+    // could allocate a second inode for the export root (a duplicate root inode
+    // produced by the destroy/lookup race).
+    fn reset_with_root(&self, data: Arc<InodeData>) {
+        let mut inodes = self.get_map_mut();
+        inodes.clear();
+        Self::insert_locked(inodes.deref_mut(), data);
     }
 }
 
@@ -499,7 +504,7 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     }
 
     /// Initialize the Passthrough file system.
-    pub fn import(&self) -> io::Result<()> {
+    fn build_root_inode(&self) -> io::Result<Arc<InodeData>> {
         let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
 
         let (path_fd, handle_opt, st) = Self::open_file_and_handle(self, &libc::AT_FDCWD, &root)
@@ -520,14 +525,18 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
         unsafe { libc::umask(0o000) };
 
         // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
-        self.inode_map.insert(Arc::new(InodeData::new(
+        Ok(Arc::new(InodeData::new(
             fuse::ROOT_ID,
             handle,
             2,
             id,
             os_compat::st_mode_u32(st.st.st_mode),
-        )));
+        )))
+    }
 
+    pub fn import(&self) -> io::Result<()> {
+        let root = self.build_root_inode()?;
+        self.inode_map.insert(root);
         Ok(())
     }
 
@@ -757,15 +766,30 @@ impl<S: BitmapSlice + Send + Sync> PassthroughFs<S> {
     }
 
     fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let name =
-            if parent == fuse::ROOT_ID && name.to_bytes_with_nul().starts_with(PARENT_DIR_CSTR) {
+        let dir = self.inode_map.get(parent)?;
+
+        // Clamp ".." to "." whenever the parent IS the export root, identified by
+        // its inode identity (InodeId) rather than just its inode number. A
+        // root-inode alias (an inode != ROOT_ID that points at the export root)
+        // must not walk above the export via "..". Keying on identity also covers a
+        // duplicate root inode created by the destroy/lookup race.
+        let name = if name.to_bytes_with_nul().starts_with(PARENT_DIR_CSTR) {
+            let is_root = parent == fuse::ROOT_ID
+                || self
+                    .inode_map
+                    .get(fuse::ROOT_ID)
+                    .map(|root| root.id == dir.id)
+                    .unwrap_or(false);
+            if is_root {
                 // Safe as this is a constant value and a valid C string.
                 CStr::from_bytes_with_nul(CURRENT_DIR_CSTR).unwrap()
             } else {
                 name
-            };
+            }
+        } else {
+            name
+        };
 
-        let dir = self.inode_map.get(parent)?;
         let dir_file = dir.get_file()?;
         let path_file = self.open_file_restricted(&dir_file, name, os_compat::O_PATH, 0)?;
         self.lookup_path_file(path_file, true)
@@ -1586,6 +1610,43 @@ mod tests {
             let inode = fs.allocate_inode(&m, &id, None).unwrap();
             assert_eq!(inode & MAX_HOST_INO, 2);
         }
+    }
+
+    // Race regression: a root-inode alias (inode != ROOT_ID, same identity as the
+    // export root) must NOT be able to walk above the export via "..".
+    // On vulnerable code (clamp keyed only on parent == ROOT_ID) this escapes.
+    #[test]
+    fn test_root_alias_dotdot_race() {
+        let source = TempDir::new().unwrap();
+        let cfg = Config {
+            root_dir: source.as_path().to_str().unwrap().to_string(),
+            no_open: true,
+            inode_file_handles: false,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::<()>::new(cfg).unwrap();
+        fs.import().unwrap();
+        let ctx = Context::default();
+        let root = fs.inode_map.get(fuse::ROOT_ID).unwrap();
+        let id = root.id;
+        let mode = root.mode;
+        let f = File::open(source.as_path()).unwrap();
+        let alias = 999u64;
+        fs.inode_map.insert(Arc::new(InodeData::new(
+            alias,
+            InodeHandle::File(f),
+            1,
+            id,
+            mode,
+        )));
+        let entry = fs
+            .lookup(&ctx, alias, &CString::new("..").unwrap())
+            .unwrap();
+        let resolved = fs.inode_map.get(entry.inode).unwrap();
+        assert_eq!(
+            resolved.id, id,
+            "'..' from a root alias escaped the export root"
+        );
     }
 
     #[test]
