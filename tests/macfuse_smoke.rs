@@ -77,13 +77,28 @@ mod macfuse_tests {
     fn integration_test_macfuse_hello() -> Result<()> {
         // test the fuse-rs repository
         let tmp_dir = TempDir::new().unwrap();
-        let mnt_dir = tmp_dir.as_path().to_str().unwrap();
+        let mountpoint = tmp_dir.as_path().canonicalize()?;
+        let mnt_dir = mountpoint.to_str().unwrap();
+        let mount_entry = format!(" on {mnt_dir} (");
         info!("test macfuse mountpoint {}", mnt_dir);
 
-        let mut daemon = macfuse::Daemon::new(mnt_dir, 2).unwrap();
-        daemon.mount().unwrap();
-        assert!(validate_hello_file(mnt_dir));
-        daemon.umount().unwrap();
+        for _ in 0..2 {
+            let mut daemon = macfuse::Daemon::new(mnt_dir, 2).unwrap();
+            daemon.mount().unwrap();
+            assert!(validate_hello_file(mnt_dir));
+            assert!(exec("/sbin/mount")?.contains(&mount_entry));
+            daemon.umount().unwrap();
+            // Helper exit does not guarantee the mount has already disappeared.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while exec("/sbin/mount")?.contains(&mount_entry) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "fuse-t left {} listed as mounted",
+                    mnt_dir
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         Ok(())
     }
 
