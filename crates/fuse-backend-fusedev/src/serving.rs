@@ -387,6 +387,9 @@ impl WorkerSet {
         if wake {
             let _ = session.wake();
         }
+        #[cfg(all(target_os = "macos", feature = "fuse-t"))]
+        session.umount_for_shutdown();
+        #[cfg(not(all(target_os = "macos", feature = "fuse-t")))]
         let _ = session.umount();
         let handles = std::mem::take(&mut self.handles);
         for handle in handles {

@@ -459,6 +459,11 @@
   and no code in the workspace relied on it.
 
 ### Fixed
+- [353](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/353): On macOS with fuse-t, unmount waits for the launched
+  `go-nfsv4` helper to exit successfully and be reaped after sending the unmount
+  command. This does not verify kernel detachment. After a timeout, retrying can
+  finish a pending teardown without resending a command that was already written.
+  The session does not forcibly kill the helper.
 - [367](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/367): CREATE and TMPFILE replies carry the `attr_flags` of the file system's `Entry`, like
   the other replies with an entry. Both servers sent 0, so a file created on a
   virtio-fs mount with per-file DAX got DAX only after the kernel evicted its
