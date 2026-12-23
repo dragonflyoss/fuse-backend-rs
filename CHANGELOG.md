@@ -83,8 +83,7 @@
   lets the FUSE mount be idmapped with `mount_setattr(MOUNT_ATTR_IDMAP)`.
   `PassthroughFs` negotiates it on its own when the new
   `Config::allow_idmap` is set; behind a `Vfs`, add it to
-  `VfsOptions::out_opts`. `OverlayFs` isn't ready for it: it copies files
-  up with the ids of the request, which are then invalid.
+  `VfsOptions::out_opts`. `OverlayFs` has its own `Config::allow_idmap`.
 - [340](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/340): Serve FreeBSD's fusefs(5) with the fusedev transport.
   `FuseSession` mounts with nmount(2), like mount_fusefs(8), and unmounts
   with `MNT_FORCE`, by file system id. Its channels wait in poll(2), so
@@ -521,6 +520,13 @@
   and ACCESS. On macOS, ACCESS still returns ENOSYS so macFUSE can check permissions itself.
   On Linux LINK gets EPERM and RENAME2 EINVAL. With `no_open`, FLUSH's ENOSYS still goes to
   the kernel. The pseudo fs answers CREATE with EACCES.
+- [364](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/364): `OverlayFs` copies files up as the daemon and gives each copy the
+  owner and mode of the lower file. It used to create the copy with the ids of
+  the request that wrote to the file, so the copy could get the caller as its
+  owner, or fail with `EACCES` where the caller can't write to the upper
+  directory. With `FsOptions::ALLOW_IDMAP` those ids are `FUSE_INVALID_UIDGID`,
+  and the new `Config::allow_idmap` now lets `OverlayFs` offer the flag.
+  `OverlayFs` creates whiteouts as the daemon too.
 - [303](https://github.com/cloud-hypervisor/fuse-backend-rs/pull/303): The sync server answers a SETXATTR request it received in full
   but cannot decode — no NUL separator in the attribute name, or a value size
   that disagrees with the body — with `EINVAL` instead of dropping it. FUSE
