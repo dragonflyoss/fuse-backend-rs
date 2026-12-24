@@ -2384,12 +2384,13 @@ mod tests {
         let new = Server::new(SuppGroupFs);
         let fresh = new.init_state();
         assert!(fresh.1.is_empty());
-        // The state of a connection that serves over io_uring can't be restored.
-        let uring = FsOptions::from_bits_retain(options.bits() | super::super::FUSE_OVER_IO_URING);
-        let err = new.restore_init(version.clone(), uring).unwrap_err();
+        // Reject the raw io_uring bit even in builds that don't name it in FsOptions.
+        let option_bits = options.bits();
+        let uring_bits = option_bits | super::super::FUSE_OVER_IO_URING;
+        let err = new.restore_init(version.clone(), uring_bits).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert_eq!(new.init_state(), fresh);
-        new.restore_init(version.clone(), options).unwrap();
+        new.restore_init(version.clone(), option_bits).unwrap();
         assert_eq!(new.init_state(), (version, options));
     }
 
@@ -2656,7 +2657,7 @@ mod tests {
             let in2: &[u8] = if ext {
                 let (version, _) = server.init_state();
                 server
-                    .restore_init(version, FsOptions::SETXATTR_EXT)
+                    .restore_init(version, FsOptions::SETXATTR_EXT.bits())
                     .unwrap();
                 setxattr_in2.as_slice()
             } else {

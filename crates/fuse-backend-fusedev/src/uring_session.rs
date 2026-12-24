@@ -5511,7 +5511,7 @@ mod tests {
         assert!(options.contains(FsOptions::OVER_IO_URING));
 
         let new = Server::new(PanicFs);
-        let err = new.restore_init(version, options).unwrap_err();
+        let err = new.restore_init(version, options.bits()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(new.init_state().1.is_empty());
     }

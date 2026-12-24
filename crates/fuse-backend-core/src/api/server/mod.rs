@@ -208,6 +208,10 @@ impl<F: FileSystem + Sync> Server<F> {
 
     /// Restore the protocol version and options from another server's `init_state()`.
     ///
+    /// Use `options.bits()` from the source server. If transferring the state across processes,
+    /// pass the received bits directly as `option_bits` so flags unknown to this build are not
+    /// lost before the check below.
+    ///
     /// A server that takes over a FUSE connection never sees INIT, so call this before it
     /// serves requests. This doesn't call `FileSystem::init()`, so the file system has to
     /// restore its own INIT state. For a `Vfs`, `Vfs::restore_from_bytes()` restores the state
@@ -223,15 +227,13 @@ impl<F: FileSystem + Sync> Server<F> {
     /// requests read from a FUSE device file description once that description is closed, so
     /// the new server needs the file descriptions that the old one read from.
     ///
-    /// Fails with `ErrorKind::Unsupported`, and restores nothing, if `options` has
+    /// Fails with `ErrorKind::Unsupported`, and restores nothing, if `option_bits` contains
     /// `FUSE_OVER_IO_URING`. The kernel then keeps the requests of the connection, apart from
     /// FORGET and INTERRUPT, on its io_uring queues, so a new server reading `/dev/fuse` would
     /// wait for them forever. `docs/fuse-uring-performance.md` explains why such a connection
-    /// can't be handed over. Rebuild options from another process with
-    /// `FsOptions::from_bits_retain()`, which keeps the flag also in builds without
-    /// `fusedev-uring`.
-    pub fn restore_init(&self, version: ServerVersion, options: FsOptions) -> io::Result<()> {
-        if options.bits() & FUSE_OVER_IO_URING != 0 {
+    /// can't be handed over.
+    pub fn restore_init(&self, version: ServerVersion, option_bits: u64) -> io::Result<()> {
+        if option_bits & FUSE_OVER_IO_URING != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "can't take over a FUSE-over-io_uring connection, its requests never reach \
@@ -243,10 +245,10 @@ impl<F: FileSystem + Sync> Server<F> {
             encode_version(version.major, version.minor),
             Ordering::Release,
         );
-        self.options.store(options.bits(), Ordering::Release);
+        self.options.store(option_bits, Ordering::Release);
         #[cfg(all(target_os = "linux", feature = "fusedev-uring"))]
         self.negotiated_init_flags
-            .store(options.bits(), Ordering::Release);
+            .store(option_bits, Ordering::Release);
         Ok(())
     }
 
