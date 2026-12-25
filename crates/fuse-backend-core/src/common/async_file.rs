@@ -30,7 +30,7 @@ use crate::{off64_t, preadv64, pwritev64};
 /// runs each request in a [`TrackedRequest`], as `FuseDevTask` does, leaks a request dropped
 /// with such IO in flight instead, which leaves the abort for a copy that a handler gives up on
 /// while its request goes on. A forgotten future skips the abort, so its memory must stay valid
-/// until the IO completes. `async_read_owned_at()` reads into a buffer that the IO owns, so its
+/// until the IO completes. `async_read_at_owned()` reads into a buffer that the IO owns, so its
 /// future may be dropped.
 pub enum File {
     /// Tokio asynchronous `File`.
@@ -163,7 +163,7 @@ impl File {
     /// The data goes to the start of `buf`, up to its capacity, and the length of `buf` grows to
     /// cover it. Unlike IO into a borrowed buffer, this IO may be dropped in flight, because
     /// tokio-uring keeps `buf` until the kernel is done with it.
-    pub async fn async_read_owned_at(
+    pub async fn async_read_at_owned(
         &self,
         mut buf: Vec<u8>,
         offset: u64,
