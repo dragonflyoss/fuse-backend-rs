@@ -67,6 +67,8 @@ use std::thread::{self, JoinHandle};
 use fuse_backend_core::api::filesystem::FileSystem;
 use fuse_backend_core::api::server::Server;
 
+#[cfg(all(target_os = "linux", any(feature = "async-io", feature = "uring")))]
+use crate::StopSignal;
 use crate::{Error, FuseChannelExt, FuseSession, Result};
 
 /// A running serving layer that owns a mounted [`FuseSession`].
@@ -365,6 +367,9 @@ fn svc_loop<F: FileSystem + Send + Sync + 'static, C: FuseChannelExt>(
 /// of [`WorkerSet::stop`].
 pub(crate) struct WorkerSet {
     exit: Arc<AtomicBool>,
+    // Wakes the `FuseDevTask` and io_uring workers when `stop()` sets `exit`.
+    #[cfg(all(target_os = "linux", any(feature = "async-io", feature = "uring")))]
+    signal: Option<StopSignal>,
     tracker: Arc<WorkerExitTracker>,
     handles: Vec<JoinHandle<()>>,
     /// The fusectl `abort` file of the connection, see
@@ -376,6 +381,8 @@ impl WorkerSet {
     pub(crate) fn new() -> Self {
         WorkerSet {
             exit: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(target_os = "linux", any(feature = "async-io", feature = "uring")))]
+            signal: None,
             tracker: Arc::new(WorkerExitTracker::default()),
             handles: Vec::new(),
             abort: None,
@@ -397,15 +404,23 @@ impl WorkerSet {
     }
 
     /// The exit flag shared with every worker.
-    // Only the async and uring serving layers hand the flag to their
-    // workers, so the accessor only exists in configurations that compile
-    // one of them.
-    #[cfg(any(
-        all(target_os = "linux", feature = "async-io"),
-        all(target_os = "linux", feature = "uring")
-    ))]
+    // Only the `/dev/fuse` thread of the uring serving layer takes the bare
+    // flag, so the accessor only exists in configurations that compile it.
+    #[cfg(all(target_os = "linux", feature = "uring"))]
     pub(crate) fn exit_flag(&self) -> Arc<AtomicBool> {
         self.exit.clone()
+    }
+
+    /// A stop signal for `FuseDevTask` and io_uring workers, which sets the
+    /// exit flag and wakes them when the set stops.
+    #[cfg(all(target_os = "linux", any(feature = "async-io", feature = "uring")))]
+    pub(crate) fn stop_signal(&mut self) -> Result<StopSignal> {
+        if let Some(signal) = &self.signal {
+            return Ok(signal.clone());
+        }
+        let signal = StopSignal::new(self.exit.clone())
+            .map_err(|e| Error::SessionFailure(format!("create the stop signal: {e}")))?;
+        Ok(self.signal.insert(signal).clone())
     }
 
     /// The exit tracker, for arming a guard at the top of a worker thread.
@@ -420,9 +435,9 @@ impl WorkerSet {
     /// Signal all workers to stop, tear the session down and join them.
     ///
     /// `wake` wakes the epoll- and poll-based channels of the session, which
-    /// snaps their wait out immediately; blocking channels and io_uring
-    /// workers instead exit through the `ENODEV`/ring-error completion that
-    /// tearing the connection down produces. In-flight
+    /// snaps their wait out immediately. The stop signal wakes `FuseDevTask`
+    /// and io_uring workers after the unmount. Blocking channels exit through
+    /// the `ENODEV` that tearing the connection down produces. In-flight
     /// requests are still served and replied before a worker exits.
     ///
     /// Open files keep the connection of a lazily unmounted file system up.
@@ -434,8 +449,14 @@ impl WorkerSet {
             let _ = session.wake();
         }
         let _ = session.umount();
-        // See FuseServing for why. If the unmount ended the connection, the
-        // write does nothing.
+        // Stop the signal after the unmount. A stopped io_uring worker may
+        // end the connection, and umount() leaves an ended mount in place.
+        #[cfg(all(target_os = "linux", any(feature = "async-io", feature = "uring")))]
+        if let Some(signal) = &self.signal {
+            signal.stop();
+        }
+        // Only serving layers that report activity opt in here. The ring
+        // workers instead end the connection at their own stop barrier.
         if let Some(mut abort) = self.abort.take() {
             self.tracker.wait_idle();
             if let Err(e) = abort.write_all(b"1") {
