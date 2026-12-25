@@ -10,21 +10,23 @@
 
 use std::fs::File;
 use std::mem::size_of;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
-use std::os::unix::prelude::CommandExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use fuse_backend_core::abi::fuse_abi::InHeader;
-use libc::{proc_pidpath, PROC_PIDPATHINFO_MAXSIZE};
 use nix::errno::Errno;
+use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::sys::signal::{signal, SigHandler, Signal};
-use nix::sys::socket::{recv, send, setsockopt, SetSockOpt};
-use nix::sys::socket::{socketpair, AddressFamily, MsgFlags, SockFlag, SockType};
-use nix::unistd::{close, fork, getpid, read, ForkResult};
+use nix::sys::socket::{send, setsockopt, shutdown, MsgFlags, SetSockOpt, Shutdown};
+use nix::unistd::read;
 use vm_memory::ByteValued;
 
 use super::{
@@ -38,6 +40,86 @@ use crate::{FuseChannelExt, FuseDevReaderExt};
 const FS_SND_SIZE: usize = 4 * 1024 * 1024;
 
 const FUSE_NFSSRV_PATH: &str = "/usr/local/bin/go-nfsv4";
+const HELPER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+type MountWaiter = JoinHandle<std::result::Result<(), String>>;
+type HelperExit = std::io::Result<ExitStatus>;
+
+struct FuseTHelper {
+    // Once closed, the monitor must not be used to send another command.
+    monitor: Option<File>,
+    mount_status: MountStatus,
+    send_error: Option<Errno>,
+    // Receiver is not Sync on its own, but FuseSession is.
+    exit: Mutex<Receiver<HelperExit>>,
+}
+
+enum MountStatus {
+    Waiting(MountWaiter),
+    Ready,
+    Failed(String),
+}
+
+enum UnmountCommand {
+    Sent,
+    Retry,
+    Failed(Errno),
+}
+
+impl FuseTHelper {
+    fn new(monitor: File, exit: Receiver<HelperExit>, mount_status: MountStatus) -> Self {
+        Self {
+            monitor: Some(monitor),
+            mount_status,
+            send_error: None,
+            exit: Mutex::new(exit),
+        }
+    }
+
+    fn wait_mount(&mut self) -> Result<()> {
+        self.mount_status = match std::mem::replace(&mut self.mount_status, MountStatus::Ready) {
+            MountStatus::Waiting(waiter) => match waiter.join() {
+                Ok(Ok(())) => MountStatus::Ready,
+                Ok(Err(e)) => MountStatus::Failed(e),
+                Err(_) => MountStatus::Failed("fuse-t mount status reader panicked".to_string()),
+            },
+            status => status,
+        };
+        match &self.mount_status {
+            MountStatus::Failed(e) => Err(SessionFailure(e.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    fn close_monitor(&mut self) {
+        if let Some(monitor) = self.monitor.take() {
+            // Wake the mount-status reader even if it still holds a dup.
+            let _ = shutdown(monitor.as_raw_fd(), Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for FuseTHelper {
+    fn drop(&mut self) {
+        self.close_monitor();
+    }
+}
+
+fn prepare_reaper() -> Result<(Sender<Child>, Receiver<HelperExit>)> {
+    let (child_tx, child_rx) = mpsc::channel::<Child>();
+    let (status_tx, status_rx) = mpsc::channel();
+    // Reserve the waiter before launching a child. It owns the child even
+    // if umount times out or the session drops.
+    thread::Builder::new()
+        .spawn(move || {
+            if let Ok(mut child) = child_rx.recv() {
+                let _ = status_tx.send(child.wait());
+            }
+        })
+        .map_err(IoError)?;
+    Ok((child_tx, status_rx))
+}
 
 #[derive(Clone, Debug)]
 pub struct RcvBuf;
@@ -90,11 +172,8 @@ pub struct FuseSession {
     file_lock: Arc<Mutex<()>>,
     bufsize: usize,
     readonly: bool,
-    monitor_file: Option<File>,
-    wait_handle: Option<JoinHandle<Result<()>>>,
+    helper: Option<FuseTHelper>,
 }
-
-unsafe impl Send for FuseSession {}
 
 impl FuseSession {
     /// Create a new fuse session, without mounting/connecting to the in kernel fuse driver.
@@ -118,8 +197,7 @@ impl FuseSession {
             file: None,
             file_lock: Arc::new(Mutex::new(())),
             bufsize: FUSE_KERN_BUF_PAGES * pagesize() + FUSE_HEADER_SIZE,
-            monitor_file: None,
-            wait_handle: None,
+            helper: None,
             readonly,
         })
     }
@@ -156,25 +234,104 @@ impl FuseSession {
 
     /// Mount the fuse mountpoint, building connection with the in kernel fuse driver.
     pub fn mount(&mut self) -> Result<()> {
-        let files = fuse_kern_mount(&self.mountpoint, &self.fsname, &self.subtype, self.readonly)?;
-        self.file = Some(files.0);
-        self.monitor_file = Some(files.1);
-        self.wait_handle = Some(self.send_mount_command()?);
-
+        if self.helper.is_some() {
+            return Err(SessionFailure(
+                "fuse-t session already mounted or teardown is still pending".to_string(),
+            ));
+        }
+        let (reaper, exit) = prepare_reaper()?;
+        let (file, monitor, child, waiter) = fuse_kern_mount(
+            Command::new(FUSE_NFSSRV_PATH),
+            &self.mountpoint,
+            &self.fsname,
+            &self.subtype,
+            self.readonly,
+        )?;
+        // The reaper is waiting for exactly one child and cannot exit before
+        // receiving it or seeing this sender dropped on a launch error.
+        reaper
+            .send(child)
+            .expect("fuse-t reaper has not received a child");
+        self.helper = Some(FuseTHelper::new(
+            monitor,
+            exit,
+            MountStatus::Waiting(waiter),
+        ));
+        self.file = Some(file);
         Ok(())
     }
 
-    /// Destroy a fuse session.
+    /// Send the unmount command and wait for the fuse-t helper to exit and be reaped.
+    ///
+    /// Success for an active session means the command was sent and the helper exited
+    /// successfully. It does not verify kernel detachment or immediate mountpoint reuse.
+    /// If the bounded wait times out, retry this method before mounting again.
     pub fn umount(&mut self) -> Result<()> {
-        if let Some(file) = self.monitor_file.take() {
-            if self.mountpoint.to_str().is_some() {
-                fuse_kern_umount(file)
-            } else {
-                Err(SessionFailure("invalid mountpoint".to_string()))
+        self.umount_with(HELPER_SHUTDOWN_TIMEOUT)
+    }
+
+    fn umount_with(&mut self, grace: Duration) -> Result<()> {
+        let Some(helper) = self.helper.as_mut() else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + grace;
+        // Wait for the mount reply before sending another bare stream command.
+        while matches!(&helper.mount_status, MountStatus::Waiting(h) if !h.is_finished()) {
+            if Instant::now() >= deadline {
+                return Err(SessionFailure(
+                    "timed out waiting for fuse-t mount status before unmount".to_string(),
+                ));
             }
-        } else {
-            Ok(())
+            sleep_until_next_poll(deadline);
         }
+
+        let mount_result = helper.wait_mount();
+        if mount_result.is_ok() {
+            if let Some(monitor) = &helper.monitor {
+                match send_unmount(monitor, deadline) {
+                    UnmountCommand::Sent => (),
+                    UnmountCommand::Retry => {
+                        return Err(SessionFailure(
+                            "timed out sending fuse-t unmount".to_string(),
+                        ));
+                    }
+                    UnmountCommand::Failed(e) => helper.send_error = Some(e),
+                }
+            }
+        }
+        // As in the original protocol, EOF follows the command. Also close a
+        // broken monitor or a failed handshake to let the helper exit.
+        helper.close_monitor();
+
+        let command_result = mount_result.and_then(|()| match helper.send_error {
+            Some(e) => Err(SessionFailure(format!("send fuse-t unmount: {e}"))),
+            None => Ok(()),
+        });
+        let exit_result = match helper
+            .exit
+            .get_mut()
+            .unwrap()
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(SessionFailure(format!(
+                "fuse-t helper exited unsuccessfully: {status}"
+            ))),
+            Ok(Err(e)) => Err(SessionFailure(format!("wait for fuse-t helper: {e}"))),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(SessionFailure("fuse-t helper reaper stopped".to_string()))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let reason = command_result
+                    .err()
+                    .map_or_else(String::new, |e| format!("; {e}"));
+                return Err(SessionFailure(format!(
+                    "timed out waiting for fuse-t helper to exit{reason}"
+                )));
+            }
+        };
+        self.helper.take();
+        command_result.and(exit_result)
     }
 
     /// Create a new fuse message channel.
@@ -197,59 +354,44 @@ impl FuseSession {
         Ok(())
     }
 
-    /// wait for fuse-t handle mount command
+    /// Wait for the fuse-t helper to acknowledge the mount command.
     pub fn wait_mount(&mut self) -> Result<()> {
-        if let Some(wait_handle) = self.wait_handle.take() {
-            let _ = wait_handle.join()?;
-        }
-        Ok(())
+        self.helper.as_mut().map_or(Ok(()), FuseTHelper::wait_mount)
     }
 
-    fn send_mount_command(&self) -> Result<JoinHandle<Result<()>>> {
-        let mon_fd = self
-            .monitor_file
-            .as_ref()
-            .ok_or(SessionFailure("monitor fd is not ready".to_string()))
-            .map(|f| f.as_raw_fd())?;
-
-        let handle = std::thread::spawn(move || {
-            let msg = b"mount";
-            if let Err(e) = send(mon_fd, msg, MsgFlags::empty()) {
-                return Err(SessionFailure(format!("send mount failed {:?}", e)));
-            };
-
-            let mut status = -1;
-            loop {
-                match recv(mon_fd, status.as_mut_slice(), MsgFlags::empty()) {
-                    Ok(0) => {
-                        return Err(SessionFailure(
-                            "mount helper exited before reporting mount status".to_string(),
-                        ));
-                    }
-                    Ok(_size) => {
-                        return if status == 0 {
-                            Ok(())
-                        } else {
-                            Err(SessionFailure(format!("mount failed status: {:?}", status)))
-                        }
-                    }
-                    Err(Errno::EINTR) => {
-                        trace!("read mount status get eintr");
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(SessionFailure(format!("get mount status failed {:?}", e)));
-                    }
-                }
+    pub(crate) fn umount_for_shutdown(&mut self) {
+        if let Err(e) = self.umount() {
+            warn!("fuse-t: {e}");
+            self.helper.take();
+            if let Some(file) = self.file.take() {
+                // Workers hold dup'd descriptors; dropping ours does not wake them.
+                let _ = shutdown(file.as_raw_fd(), Shutdown::Both);
             }
-        });
-        Ok(handle)
+        }
     }
+}
+
+fn spawn_mount_waiter(monitor: &File) -> Result<MountWaiter> {
+    // The waiter owns its fd even if the session is unmounted before wait_mount().
+    let mut monitor = monitor.try_clone().map_err(IoError)?;
+    thread::Builder::new()
+        .spawn(move || {
+            let mut status = [0; size_of::<i32>()];
+            std::io::Read::read_exact(&mut monitor, &mut status)
+                .map_err(|e| format!("read fuse-t mount status: {e}"))?;
+            let status = i32::from_ne_bytes(status);
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(format!("mount failed status: {status}"))
+            }
+        })
+        .map_err(IoError)
 }
 
 impl Drop for FuseSession {
     fn drop(&mut self) {
-        let _ = self.umount();
+        self.umount_for_shutdown();
     }
 }
 
@@ -369,124 +511,392 @@ impl FuseChannelExt for FuseChannel {
 }
 
 fn fuse_kern_mount(
+    mut cmd: Command,
     mountpoint: &Path,
     fsname: &str,
     subtype: &str,
     rd_only: bool,
-) -> Result<(File, File)> {
+) -> Result<(File, File, Child, MountWaiter)> {
     unsafe { signal(Signal::SIGCHLD, SigHandler::SigDfl) }
         .map_err(|e| SessionFailure(format!("fail to reset SIGCHLD handler{:?}", e)))?;
 
-    let (fd0, fd1) = socketpair(
-        AddressFamily::Unix,
-        SockType::Stream,
-        None,
-        SockFlag::empty(),
+    let (helper_data, data) = UnixStream::pair().map_err(IoError)?;
+    for stream in [&helper_data, &data] {
+        setsockopt(stream, SndBuf, &FS_SND_SIZE).map_err(|e| IoError(e.into()))?;
+        setsockopt(stream, RcvBuf, &FS_SND_SIZE).map_err(|e| IoError(e.into()))?;
+    }
+    let (helper_monitor, monitor) = UnixStream::pair().map_err(IoError)?;
+    let monitor = File::from(OwnedFd::from(monitor));
+    let wait_handle = spawn_mount_waiter(&monitor)?;
+
+    // Queue the first command on the empty socket before starting the helper.
+    // Teardown waits for its reply before sending a second command.
+    let msg = b"mount";
+    let n = send(
+        monitor.as_raw_fd(),
+        msg,
+        MsgFlags::from_bits_retain(libc::MSG_NOSIGNAL),
     )
-    .map_err(|e| SessionFailure(format!("create socket failed {:?}", e)))?;
+    .map_err(|e| IoError(e.into()))?;
+    if n != msg.len() {
+        return Err(SessionFailure(
+            "short write of fuse-t mount command".to_string(),
+        ));
+    }
 
-    setsockopt(&fd0, SndBuf, &FS_SND_SIZE)
-        .map_err(|e| SessionFailure(format!("set fd0 socket snd size {:?}", e)))?;
-    setsockopt(&fd0, RcvBuf, &FS_SND_SIZE)
-        .map_err(|e| SessionFailure(format!("set fd0 socket rcv size {:?}", e)))?;
-    setsockopt(&fd1, SndBuf, &FS_SND_SIZE)
-        .map_err(|e| SessionFailure(format!("set fd1 socket snd size {:?}", e)))?;
-    setsockopt(&fd1, RcvBuf, &FS_SND_SIZE)
-        .map_err(|e| SessionFailure(format!("set fd1 socket rcv size {:?}", e)))?;
-
-    let (mon_fd0, mon_fd1) = socketpair(
-        AddressFamily::Unix,
-        SockType::Stream,
-        None,
-        SockFlag::empty(),
-    )
-    .map_err(|e| SessionFailure(format!("create mon socket failed {:?}", e)))?;
-
-    let res;
+    let data_fd = helper_data.as_raw_fd();
+    let monitor_fd = helper_monitor.as_raw_fd();
+    cmd.env("_FUSE_CALL_BY_LIB", "1")
+        .env("_FUSE_COMMFD", data_fd.to_string())
+        .env("_FUSE_MONFD", monitor_fd.to_string())
+        .env("_FUSE_COMMVERS", "2")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .arg("--noatime=true")
+        .arg("--dontbrowse=true")
+        .args(["--volname", &format!("{}-{}", fsname, subtype)]);
+    if let Ok(path) = std::env::current_exe() {
+        cmd.env("_FUSE_DAEMON_PATH", path);
+    }
+    if rd_only {
+        cmd.arg("-r");
+    }
+    cmd.arg(mountpoint);
+    // SAFETY: these descriptors remain owned in the parent until spawn
+    // returns. Only the two helper ends survive exec, and the callback
+    // performs only async-signal-safe operations in the forked child.
     unsafe {
-        res = fork().map_err(|e| SessionFailure(format!("fork mount_macfuse failed {:?}", e)))?;
-    }
-
-    match res {
-        ForkResult::Parent { .. } => {
-            close(fd0).map_err(|e| SessionFailure(format!("parent close fd0 failed {:?}", e)))?;
-            close(mon_fd0)
-                .map_err(|e| SessionFailure(format!("parent close mon fd0 failed {:?}", e)))?;
-            Ok((File::from(fd1), File::from(mon_fd1)))
-        }
-        ForkResult::Child => {
-            close(fd1).map_err(|e| SessionFailure(format!("child close fd1 failed {:?}", e)))?;
-            close(mon_fd1)
-                .map_err(|e| SessionFailure(format!("child close mon fd1 failed {:?}", e)))?;
-
-            let mut daemon_path: Vec<u8> = Vec::with_capacity(PROC_PIDPATHINFO_MAXSIZE as usize);
-            unsafe {
-                let res = proc_pidpath(
-                    getpid().as_raw(),
-                    daemon_path.as_mut_ptr() as *mut libc::c_void,
-                    PROC_PIDPATHINFO_MAXSIZE as u32,
-                );
-                if res > 0 {
-                    daemon_path.set_len(res as usize);
-                }
-            };
-            if !daemon_path.is_empty() {
-                let daemon_path = String::from_utf8(daemon_path)
-                    .map_err(|e| SessionFailure(format!("get pid path failed {:?}", e)))?;
-                std::env::set_var("_FUSE_DAEMON_PATH", daemon_path);
-            }
-
-            std::env::set_var("_FUSE_CALL_BY_LIB", "1");
-            std::env::set_var("_FUSE_COMMFD", format!("{}", fd0.as_raw_fd()));
-            std::env::set_var("_FUSE_MONFD", format!("{}", mon_fd0.as_raw_fd()));
-            std::env::set_var("_FUSE_COMMVERS", "2");
-
-            // Mirror libfuse-t's mount_darwin.c: the server is daemonized
-            // before exec -- a fresh session and stdio on /dev/null -- so it
-            // is not tied to the daemon's session, terminal or pipes.  The
-            // server logs to ~/Library/Logs/fuse-t, not stdio, so nothing is
-            // lost by detaching it.
-            unsafe { libc::setsid() };
-            if let Ok(devnull) = File::options().read(true).write(true).open("/dev/null") {
-                let null_fd = devnull.as_raw_fd();
-                unsafe {
-                    libc::dup2(null_fd, libc::STDIN_FILENO);
-                    libc::dup2(null_fd, libc::STDOUT_FILENO);
-                    libc::dup2(null_fd, libc::STDERR_FILENO);
+        cmd.pre_exec(move || {
+            libc::setsid();
+            for fd in [data_fd, monitor_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
                 }
             }
-
-            let mut cmd = Command::new(FUSE_NFSSRV_PATH);
-            cmd.arg("--noatime=true")
-                .arg("--dontbrowse=true")
-                .args(["--volname", &format!("{}-{}", fsname, subtype)]);
-            if rd_only {
-                cmd.arg("-r");
-            }
-            cmd.arg(mountpoint);
-            let _ = cmd.exec();
-            panic!("never arrive here")
-        }
+            Ok(())
+        });
     }
+    let child = cmd.spawn().map_err(IoError)?;
+    Ok((File::from(OwnedFd::from(data)), monitor, child, wait_handle))
 }
-/// Umount a fuse file system
-fn fuse_kern_umount(file: File) -> Result<()> {
-    let msg = b"unmount";
-    send(file.as_raw_fd(), msg, MsgFlags::empty())
-        .map_err(|e| SessionFailure(format!("send unmount failed {:?}", e)))?;
 
-    drop(file);
+fn send_unmount(monitor: &File, deadline: Instant) -> UnmountCommand {
+    // MSG_DONTWAIT alone can block on a Darwin Unix-domain stream. The
+    // mount-status reader has finished by the time this command is sent.
+    if let Err(e) = fcntl(monitor, FcntlArg::F_GETFL).and_then(|flags| {
+        let flags = OFlag::from_bits_retain(flags);
+        fcntl(monitor, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+    }) {
+        return UnmountCommand::Failed(e);
+    }
+    let message = b"unmount";
+    while Instant::now() < deadline {
+        match send(
+            monitor.as_raw_fd(),
+            message,
+            MsgFlags::from_bits_retain(libc::MSG_NOSIGNAL),
+        ) {
+            Ok(n) if n == message.len() => return UnmountCommand::Sent,
+            // The protocol sends bare commands. The peer may already have
+            // consumed a short write, so a retry must not send it again.
+            Ok(_) => return UnmountCommand::Failed(Errno::EIO),
+            Err(Errno::EINTR) => continue,
+            Err(Errno::EAGAIN) => sleep_until_next_poll(deadline),
+            Err(e) => return UnmountCommand::Failed(e),
+        }
+    }
+    UnmountCommand::Retry
+}
 
-    Ok(())
+fn sleep_until_next_poll(deadline: Instant) {
+    thread::sleep(HELPER_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
-    use std::os::unix::io::FromRawFd;
-    use std::path::Path;
+    use nix::sys::wait::{waitpid, WaitPidFlag};
+    use nix::unistd::Pid;
+    use std::io::Write;
     use vmm_sys_util::tempdir::TempDir;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    // Run a direct child without requiring the fuse-t package or a mount.
+    fn fake_helper(script: &str) -> (FuseTHelper, Pid) {
+        let (monitor, peer) = UnixStream::pair().unwrap();
+        let (reaper, exit) = prepare_reaper().unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::from(OwnedFd::from(peer)))
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(child.id() as libc::pid_t);
+        reaper.send(child).unwrap();
+        (
+            FuseTHelper::new(File::from(OwnedFd::from(monitor)), exit, MountStatus::Ready),
+            pid,
+        )
+    }
+
+    fn new_session() -> (TempDir, FuseSession) {
+        let dir = TempDir::new().unwrap();
+        let session = FuseSession::new(dir.as_path(), "foo", "bar", false).unwrap();
+        (dir, session)
+    }
+
+    fn assert_reaped(pid: Pid) {
+        // A second wait must fail: production code already collected its status.
+        assert_eq!(waitpid(pid, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
+    }
+
+    #[test]
+    fn test_session_is_send_and_sync() {
+        fn send_and_sync<T: Send + Sync>() {}
+        send_and_sync::<FuseSession>();
+    }
+
+    #[test]
+    fn test_launched_helper_inherits_both_sockets_and_is_reaped() {
+        let (_dir, mut session) = new_session();
+        let (reaper, exit) = prepare_reaper().unwrap();
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args([
+            "-c",
+            r#"
+            IFS= read -r -n 5 -u "$_FUSE_MONFD" cmd && test "$cmd" = mount || exit 1
+            printf X >&"$_FUSE_COMMFD" || exit 2
+            printf '\000\000\000\000' >&"$_FUSE_MONFD" || exit 3
+            IFS= read -r -u "$_FUSE_MONFD" cmd; test "$cmd" = unmount
+        "#,
+        ]);
+        let (mut data, monitor, child, waiter) =
+            fuse_kern_mount(cmd, session.mountpoint(), "foo", "bar", false).unwrap();
+        let pid = Pid::from_raw(child.id() as libc::pid_t);
+        reaper.send(child).unwrap();
+        session.helper = Some(FuseTHelper::new(
+            monitor,
+            exit,
+            MountStatus::Waiting(waiter),
+        ));
+        session.umount_with(TEST_TIMEOUT).unwrap();
+        let mut byte = [0];
+        std::io::Read::read_exact(&mut data, &mut byte).unwrap();
+        assert_eq!(byte, *b"X");
+        assert!(session.helper.is_none());
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn test_umount_retries_wait_without_resending() {
+        let (_dir, mut session) = new_session();
+        let (monitor, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let (status, exit) = mpsc::channel();
+        session.helper = Some(FuseTHelper::new(
+            File::from(OwnedFd::from(monitor)),
+            exit,
+            MountStatus::Ready,
+        ));
+        let err = session.umount_with(Duration::from_millis(30)).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("waiting for fuse-t helper to exit"));
+        assert!(session
+            .mount()
+            .unwrap_err()
+            .to_string()
+            .contains("teardown"));
+        let mut command = Vec::new();
+        std::io::Read::read_to_end(&mut peer, &mut command).unwrap();
+        assert_eq!(command, b"unmount");
+        assert!(session.helper.as_ref().unwrap().monitor.is_none());
+        status.send(Ok(ExitStatus::default())).unwrap();
+        session.umount_with(TEST_TIMEOUT).unwrap();
+        assert!(session.helper.is_none());
+    }
+
+    #[test]
+    fn test_reaper_survives_helper_drop_without_signaling_child() {
+        let (monitor, _peer) = UnixStream::pair().unwrap();
+        let (reaper, exit) = prepare_reaper().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "IFS= read -r ignored; exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let pid = Pid::from_raw(child.id() as libc::pid_t);
+        reaper.send(child).unwrap();
+        let (_dir, mut session) = new_session();
+        session.helper = Some(FuseTHelper::new(
+            File::from(OwnedFd::from(monitor)),
+            exit,
+            MountStatus::Ready,
+        ));
+        let err = session.umount_with(Duration::from_millis(30)).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("waiting for fuse-t helper to exit"));
+        let mut helper = session.helper.take().unwrap();
+        // Keep the receiver only to observe completion after dropping the helper.
+        let status = std::mem::replace(helper.exit.get_mut().unwrap(), mpsc::channel().1);
+        assert!(matches!(status.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(helper);
+        drop(session);
+        drop(input);
+        assert!(status
+            .recv_timeout(TEST_TIMEOUT)
+            .unwrap()
+            .unwrap()
+            .success());
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn test_umount_waits_for_complete_mount_status_before_sending() {
+        let (_dir, mut session) = new_session();
+        let (monitor, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let monitor = File::from(OwnedFd::from(monitor));
+        let waiter = spawn_mount_waiter(&monitor).unwrap();
+        let (status, exit) = mpsc::channel();
+        session.helper = Some(FuseTHelper::new(
+            monitor,
+            exit,
+            MountStatus::Waiting(waiter),
+        ));
+        peer.write_all(&[0; 2]).unwrap();
+        let err = session.umount_with(Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains("mount status before unmount"));
+        assert!(session.helper.as_ref().unwrap().monitor.is_some());
+        peer.write_all(&[0; 2]).unwrap();
+        status.send(Ok(ExitStatus::default())).unwrap();
+        session.umount_with(TEST_TIMEOUT).unwrap();
+        let mut command = Vec::new();
+        std::io::Read::read_to_end(&mut peer, &mut command).unwrap();
+        assert_eq!(command, b"unmount");
+    }
+
+    #[test]
+    fn test_umount_retries_when_no_command_was_written() {
+        let (_dir, mut session) = new_session();
+        let (helper, pid) = fake_helper("IFS= read -r cmd; test \"$cmd\" = unmount");
+        session.helper = Some(helper);
+        let err = session.umount_with(Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains("timed out sending fuse-t unmount"));
+        assert!(session.helper.as_ref().unwrap().monitor.is_some());
+        session.umount_with(TEST_TIMEOUT).unwrap();
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn test_umount_retains_permanent_send_error_across_timeout() {
+        let (_dir, mut session) = new_session();
+        let (monitor, _peer) = UnixStream::pair().unwrap();
+        monitor.shutdown(std::net::Shutdown::Write).unwrap();
+        let (status, exit) = mpsc::channel();
+        session.helper = Some(FuseTHelper::new(
+            File::from(OwnedFd::from(monitor)),
+            exit,
+            MountStatus::Ready,
+        ));
+        let err = session.umount_with(Duration::from_millis(30)).unwrap_err();
+        assert!(err.to_string().contains("send fuse-t unmount"));
+        assert!(session.helper.as_ref().unwrap().monitor.is_none());
+        status.send(Ok(ExitStatus::default())).unwrap();
+        let err = session.umount_with(TEST_TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("send fuse-t unmount"));
+        assert!(session.helper.is_none());
+    }
+
+    #[test]
+    fn test_umount_reports_unsuccessful_child_exit() {
+        let (_dir, mut session) = new_session();
+        let (helper, pid) = fake_helper("IFS= read -r cmd; exit 7");
+        session.helper = Some(helper);
+        let err = session.umount_with(TEST_TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("exited unsuccessfully"), "{}", err);
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn test_serving_drop_wakes_worker_after_failed_mount_status() {
+        use crate::{SyncFuseServing, SyncServingConfig};
+        use fuse_backend_core::api::filesystem::FileSystem;
+        use fuse_backend_core::api::server::Server;
+
+        struct StubFileSystem;
+        impl FileSystem for StubFileSystem {
+            type Inode = u64;
+            type Handle = u64;
+        }
+
+        let (_dir, mut session) = new_session();
+        let (data, data_peer) = UnixStream::pair().unwrap();
+        session.set_fuse_file(File::from(OwnedFd::from(data)));
+        let (monitor, mut monitor_peer) = UnixStream::pair().unwrap();
+        monitor_peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let monitor = File::from(OwnedFd::from(monitor));
+        let waiter = spawn_mount_waiter(&monitor).unwrap();
+        let (status, exit) = mpsc::channel();
+        session.helper = Some(FuseTHelper::new(
+            monitor,
+            exit,
+            MountStatus::Waiting(waiter),
+        ));
+        monitor_peer.write_all(&[0; 2]).unwrap();
+        monitor_peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(session
+            .wait_mount()
+            .unwrap_err()
+            .to_string()
+            .contains("read fuse-t mount status"));
+        status.send(Ok(ExitStatus::default())).unwrap();
+
+        let server = Arc::new(Server::new(StubFileSystem));
+        let serving = SyncFuseServing::new(session, server, SyncServingConfig::default()).unwrap();
+        let (done, stopped) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            drop(serving);
+            let _ = done.send(());
+        });
+        // Keep the peer alive until the destructor returns; a mere close of
+        // the session's data fd must not be enough to join the worker.
+        let result = stopped.recv_timeout(TEST_TIMEOUT);
+        drop(data_peer);
+        stopper.join().unwrap();
+        result.unwrap();
+
+        let mut command = Vec::new();
+        std::io::Read::read_to_end(&mut monitor_peer, &mut command).unwrap();
+        assert!(command.is_empty());
+    }
+
+    #[test]
+    fn test_send_unmount_is_bounded_when_peer_does_not_read() {
+        let (monitor, _peer) = UnixStream::pair().unwrap();
+        monitor.set_nonblocking(true).unwrap();
+        loop {
+            match send(monitor.as_raw_fd(), b"unmount", MsgFlags::empty()) {
+                Ok(n) if n > 0 => continue,
+                Err(Errno::EAGAIN) => break,
+                result => panic!("could not fill monitor socket: {:?}", result),
+            }
+        }
+        monitor.set_nonblocking(false).unwrap();
+        // If the code regresses to a blocking send, fail rather than hang CI.
+        monitor.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let monitor = File::from(OwnedFd::from(monitor));
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(30);
+        assert!(matches!(
+            send_unmount(&monitor, deadline),
+            UnmountCommand::Retry
+        ));
+        assert!(start.elapsed() < TEST_TIMEOUT);
+    }
 
     #[test]
     fn test_new_session() {
@@ -500,7 +910,8 @@ mod tests {
 
     #[test]
     fn test_new_channel() {
-        let ch = FuseChannel::new(unsafe { File::from_raw_fd(0) }, Arc::new(Mutex::new(())), 3);
+        let file = File::open("/dev/null").unwrap();
+        let ch = FuseChannel::new(file, Arc::new(Mutex::new(())), 3);
         assert!(ch.is_ok());
     }
 }

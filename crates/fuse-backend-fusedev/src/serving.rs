@@ -433,6 +433,9 @@ impl WorkerSet {
         if wake {
             let _ = session.wake();
         }
+        #[cfg(all(target_os = "macos", feature = "fuse-t"))]
+        session.umount_for_shutdown();
+        #[cfg(not(all(target_os = "macos", feature = "fuse-t")))]
         let _ = session.umount();
         // See FuseServing for why. If the unmount ended the connection, the
         // write does nothing.
